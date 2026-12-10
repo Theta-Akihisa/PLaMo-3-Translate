@@ -77,5 +77,40 @@
       "During the eight-week beta, weekly support requests about lost drafts fell from about forty to just three.",
       "During the eight-week beta, weekly support requests about lost drafts dropped from roughly forty to just three, and none of them involved data that could not be restored."
     ]
-  }
+  },
+  "repeatedMidEdits": [
+    {
+      "document": "doc1-tech",
+      "find": "Ordering edits by wall-clock time would therefore produce surprising results, which is the main reason we avoided last-writer-wins.",
+      "rewrites": [
+        "Ordering edits by wall-clock time would therefore produce surprising results, which is the main reason we chose not to use last-writer-wins.",
+        "Ordering edits by wall-clock time would therefore produce confusing results, which is the main reason we chose not to use last-writer-wins.",
+        "Ordering edits by wall-clock time would therefore produce confusing and sometimes wrong results, which is the main reason we chose not to use last-writer-wins.",
+        "Ordering edits by device clocks would therefore produce confusing and sometimes wrong results, which is the main reason we chose not to use last-writer-wins.",
+        "Ordering edits by device clocks would therefore produce confusing and sometimes wrong results, which is the main reason we chose not to use last-writer-wins for any field."
+      ]
+    },
+    {
+      "document": "doc2-news",
+      "find": "試験航行には島の住民や高校生も招待される予定で、参加者の意見を座席の配置や案内表示に反映させるという。",
+      "rewrites": [
+        "試験航行には島の住民や高校生も招待される予定で、参加者の意見を座席の配置や案内表示に生かすという。",
+        "試験航行には島の住民や地元の高校生も招待される予定で、参加者の意見を座席の配置や案内表示に生かすという。",
+        "試験航行には島の住民や地元の高校生も招待される予定で、参加者から寄せられた意見を座席の配置や案内表示に生かすという。",
+        "試験航行には島の住民や地元の高校生など約 100 人が招待される予定で、参加者から寄せられた意見を座席の配置や案内表示に生かすという。",
+        "試験航行には島の住民や地元の高校生など約 100 人が招待される予定で、参加者から寄せられた意見を座席の配置や船内の案内表示に生かすという。"
+      ]
+    },
+    {
+      "document": "doc4-glossary",
+      "find": "Adjust the timer in steps of 0.1 seconds until the dose matches.",
+      "rewrites": [
+        "Adjust the timer in steps of 0.1 seconds until the dose matches your target.",
+        "Adjust the timer in small steps of 0.1 seconds until the dose matches your target.",
+        "Adjust the timer in small steps of 0.1 seconds, running one cycle after each change, until the dose matches your target.",
+        "Adjust the timer in small steps of 0.1 seconds, running one cycle after each change, until the dose matches your target within 0.2 grams.",
+        "Adjust the grind timer in small steps of 0.1 seconds, running one cycle after each change, until the dose matches your target within 0.2 grams."
+      ]
+    }
+  ]
 }

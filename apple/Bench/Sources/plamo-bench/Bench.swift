@@ -49,6 +49,11 @@ struct Options {
     var editShortMaxTokens = 8
     /// 繰り返し編集（R1）の系列数（各系列: 原文を全文生成 → 最後の文の書き換えを順に送る）
     var reeditSeries = 3
+    /// 文書途中の段落の繰り返し編集（R2、コーパスの `repeatedMidEdits`）を測るか。`--no-extras` とは独立
+    /// （`--no-extras --only …` で R2 の文書だけを速く測れる）
+    var midReedits = true
+    /// `--replay` で、記録したプロンプトのうちこの種類のものだけを送る（各連続部分の直前のプロンプトも状態づくりに送る）
+    var replayKinds: Set<String> = []
 
     static func parse(_ args: [String]) -> Options {
         var o = Options()
@@ -78,6 +83,8 @@ struct Options {
             case "--segment-block": o.segmentBlock = Int(value())!
             case "--segment-layout": o.segmentLayout = value()
             case "--reedit-series": o.reeditSeries = Int(value())!
+            case "--no-mid-reedits": o.midReedits = false
+            case "--replay-kind": o.replayKinds.insert(value())
             case "--cold-repeats": o.coldRepeats = Int(value())!
             case "--history": o.history = value()
             case "--capacity": o.capacity = Int(value())!
@@ -110,11 +117,15 @@ struct Corpus: Codable {
     struct Edit: Codable { var sourceLang: String?; var targetLang: String; var original: String; var edited: String }
     /// 同じ段落（`edit.original`）の最後の文 `find` を `rewrites` の順に書き換えて再送する（ライブ翻訳の打鍵中の使い方）
     struct RepeatedEdit: Codable { var find: String; var rewrites: [String] }
+    /// 文書 `document` の途中の段落の最後の文 `find`（文書中で 1 回だけ現れる）を `rewrites` の順に書き換え、
+    /// そのたびに文書全体を再送する（他の段落は段落キャッシュに当たり、編集した段落だけを history つきで翻訳する）
+    struct RepeatedMidEdit: Codable { var document: String; var find: String; var rewrites: [String] }
     var documents: [CorpusDocument]
     var midEdit: MidEdit
     var cold: Single
     var edit: Edit
     var repeatedEdit: RepeatedEdit?
+    var repeatedMidEdits: [RepeatedMidEdit]?
 }
 
 // MARK: - Results
@@ -147,6 +158,14 @@ struct DocumentResult: Codable {
     var paragraphs: [RequestResult]
 }
 
+/// R2 の 1 系列: 文書を翻訳した直後から、同じ段落の編集を KV を戻さずに続けて送った結果（`edits[0]` が 1 回目の編集）
+struct MidReeditSeries: Codable {
+    var document: String
+    /// 編集した段落の位置（0 から）
+    var paragraph: Int
+    var edits: [RequestResult]
+}
+
 struct PassResult: Codable {
     var pass: Int
     var warmup: Bool
@@ -164,6 +183,9 @@ struct PassResult: Codable {
     /// 繰り返し編集（R1）の系列。各系列の先頭は原文（全文生成）、続いて書き換えた版（生成 `editShortMaxTokens`）。
     /// 系列の間には無関係なプロンプト（初回の段落）を挟む
     var repeatedEdits: [[RequestResult]]?
+    /// 文書途中の段落の繰り返し編集（R2）。各文書の翻訳（と文書途中の編集）の直後に、その文書の系列を送る。
+    /// 編集のあいだで KV を戻さない（`midEditRepeats` と違い、2 回目以降は直前の編集の KV が残った状態から送る）
+    var midDocumentReedits: [MidReeditSeries]?
     /// `segments` で区間ごとのトークン化が全体と一致せず、1 ブロックに戻したリクエスト数（0 であるべき）
     var layoutFallbacks: Int?
     var engineLoadSeconds: Double
@@ -175,6 +197,8 @@ struct BenchResult: Codable {
     var passes: [PassResult]
     /// 1 パス目（計測用の最初のパス）で送ったプロンプト（G1 の再生用）
     var prompts: [String]
+    /// `prompts` の各リクエストの種類（`RequestResult.kind`。`--replay-kind` で選ぶのに使う）
+    var promptKinds: [String]?
     var peakRSSKiB: Int?
     var peakRssAnonKiB: Int?
 }
@@ -229,6 +253,7 @@ final class Runner {
     /// 直前に送ったプロンプト
     var lastPrompt = ""
     var prompts: [String] = []
+    var promptKinds: [String] = []
 
     init(engine: LlamaEngine, options: Options) {
         self.engine = engine
@@ -254,7 +279,7 @@ final class Runner {
     func run(prompt: String, kind: String, index: Int, historyPairs: Int, start: ContinuousClock.Instant? = nil,
              maxTokens: Int? = nil) async throws -> RequestResult {
         let start = start ?? clock.now
-        if recordPrompts { prompts.append(prompt) }
+        if recordPrompts { prompts.append(prompt); promptKinds.append(kind) }
         lastPrompt = prompt
         let before = await engine.stats
         var first: ContinuousClock.Instant?
@@ -311,8 +336,10 @@ func settings(for doc: CorpusDocument, options: Options) -> TranslationSettings 
 
 /// `Translator.translateDocument` のループ（段落キャッシュ付き）。`cache` はキーを原文だけにした簡易版
 /// （同じ文書・同じ設定の中でしか使わないので、アプリのキーと同じ判定になる）。
+/// `kind` / `maxTokens` は段落キャッシュに当たらなかった段落のリクエストに付ける種類と生成の上限（nil なら `--max-tokens`）。
 func translateDocument(_ text: String, id: String, settings: TranslationSettings, runner: Runner,
-                       cache: inout [String: String]) async throws -> DocumentResult {
+                       cache: inout [String: String], kind: String = "paragraph",
+                       maxTokens: Int? = nil) async throws -> DocumentResult {
     var doc = DocumentAssembler(source: text)
     var history = makeHistory(runner.options, limit: settings.historyLimit)
     var results: [RequestResult] = []
@@ -327,7 +354,7 @@ func translateDocument(_ text: String, id: String, settings: TranslationSettings
             index += 1
             continue
         }
-        let r = try await runner.run(req, kind: "paragraph", index: index, historyTrimTarget: history.keep)
+        let r = try await runner.run(req, kind: kind, index: index, maxTokens: maxTokens, historyTrimTarget: history.keep)
         doc.complete(output: r.output)
         if !r.truncated && !r.output.isEmpty {
             history.append(HistoryPair(source: src, translation: r.output))
@@ -372,7 +399,7 @@ func log(_ s: String) {
 // MARK: - Passes
 
 func runPass(_ pass: Int, warmup: Bool, corpus: Corpus, texts: [String: String], options: Options,
-             recordPrompts: Bool) async throws -> (PassResult, [String]) {
+             recordPrompts: Bool) async throws -> (PassResult, [String], [String]) {
     let loadStart = clock.now
     let engine = try makeEngine(options)
     let loadSeconds = seconds(clock.now - loadStart)
@@ -414,6 +441,28 @@ func runPass(_ pass: Int, warmup: Bool, corpus: Corpus, texts: [String: String],
                                                  maxTokens: options.editShortMaxTokens))
             }
             result.midEditRepeats = reps
+        }
+        if options.midReedits {
+            // R2: 文書途中の段落の最後の文を順に書き換え、そのたびに文書全体を再送する（KV は戻さない）。
+            // 生成は TTFT を測るため `editShortMaxTokens` で打ち切る（打ち切った訳は段落キャッシュに入らないので、毎回その段落だけを翻訳する）
+            for me in corpus.repeatedMidEdits ?? [] where me.document == doc.id {
+                precondition(text.components(separatedBy: me.find).count == 2, "repeatedMidEdits.find must occur once in \(doc.id)")
+                var edits: [RequestResult] = []
+                for (i, rewrite) in me.rewrites.enumerated() {
+                    let edited = text.replacingOccurrences(of: me.find, with: rewrite)
+                    let e = try await translateDocument(edited, id: doc.id + "+r2", settings: s, runner: runner, cache: &cache,
+                                                        kind: "midReedit", maxTokens: options.editShortMaxTokens)
+                    precondition(e.paragraphs.count == 1, "mid-document re-edit should miss the cache exactly once")
+                    precondition(i == 0 || e.paragraphs[0].index == edits[0].index)
+                    edits.append(e.paragraphs[0])
+                }
+                let first = edits[0]
+                log("pass \(pass) \(doc.id) R2 #\(first.index) (history \(first.historyPairs)): ttft "
+                    + edits.map { String(format: "%.3f", $0.ttft) }.joined(separator: " ")
+                    + " decoded " + edits.map { "\($0.promptTokensDecoded)" }.joined(separator: " "))
+                result.midDocumentReedits = (result.midDocumentReedits ?? []) + [
+                    MidReeditSeries(document: doc.id, paragraph: first.index, edits: edits)]
+            }
         }
     }
     if options.extras {
@@ -462,18 +511,30 @@ func runPass(_ pass: Int, warmup: Bool, corpus: Corpus, texts: [String: String],
             await shutdownAndRelease(e)
         }
     }
-    return (result, runner.prompts)
+    return (result, runner.prompts, runner.promptKinds)
 }
 
 /// G1: 記録したプロンプト列をそのままの順序で送り、出力を記録する。
 func replay(_ path: String, options: Options) async throws -> PassResult {
     let data = try Data(contentsOf: URL(fileURLWithPath: path))
     let source = try JSONDecoder().decode(BenchResult.self, from: data)
+    var selected = Array(source.prompts.indices)
+    if !options.replayKinds.isEmpty {
+        // 選んだ種類のプロンプトと、その各連続部分の直前のプロンプト（KV の状態を記録時と同じ並びにするため）
+        guard let kinds = source.promptKinds, kinds.count == source.prompts.count else {
+            fatalError("--replay-kind needs promptKinds in \(path)")
+        }
+        selected = kinds.indices.filter { i in
+            options.replayKinds.contains(kinds[i])
+                || (i + 1 < kinds.count && options.replayKinds.contains(kinds[i + 1]) && !options.replayKinds.contains(kinds[i]))
+        }
+        guard !selected.isEmpty else { fatalError("no prompts of kinds \(options.replayKinds) in \(path)") }
+    }
     let engine = try makeEngine(options)
     let runner = Runner(engine: engine, options: options)
     var rs: [RequestResult] = []
-    for (i, p) in source.prompts.enumerated() {
-        rs.append(try await runner.run(prompt: p, kind: "replay", index: i, historyPairs: -1))
+    for i in selected {
+        rs.append(try await runner.run(prompt: source.prompts[i], kind: "replay", index: i, historyPairs: -1))
     }
     #if BENCH_BASELINE_ENGINE
     let fallbacks: Int? = nil
@@ -514,11 +575,16 @@ struct Bench {
             "segmentBlock": options.segmentBlock.map(String.init) ?? "default",
             "segmentLayout": options.segmentLayout ?? "default",
             "reeditSeries": "\(options.reeditSeries)",
+            "midReedits": "\(options.midReedits)",
+            "only": options.only.sorted().joined(separator: ","),
+            "extras": "\(options.extras)",
         ]
         var passes: [PassResult] = []
         var prompts: [String] = []
+        var promptKinds: [String] = []
         if !options.replay.isEmpty {
             config["replay"] = options.replay
+            config["replayKinds"] = options.replayKinds.sorted().joined(separator: ",")
             passes.append(try await replay(options.replay, options: options))
         } else {
             let dir = URL(fileURLWithPath: options.corpus)
@@ -529,14 +595,14 @@ struct Bench {
             }
             for p in 0..<(options.warmup + options.runs) {
                 let warm = p < options.warmup
-                let (r, ps) = try await runPass(p, warmup: warm, corpus: corpus, texts: texts, options: options,
-                                                recordPrompts: p == options.warmup)
+                let (r, ps, ks) = try await runPass(p, warmup: warm, corpus: corpus, texts: texts, options: options,
+                                                    recordPrompts: p == options.warmup)
                 passes.append(r)
-                if !ps.isEmpty { prompts = ps }
+                if !ps.isEmpty { prompts = ps; promptKinds = ks }
             }
         }
         let result = BenchResult(label: options.label, config: config, passes: passes, prompts: prompts,
-                                 peakRSSKiB: peakRSSKiB(), peakRssAnonKiB: peakAnonKiB > 0 ? peakAnonKiB : nil)
+                                 promptKinds: promptKinds.isEmpty ? nil : promptKinds, peakRSSKiB: peakRSSKiB(), peakRssAnonKiB: peakAnonKiB > 0 ? peakAnonKiB : nil)
         let enc = JSONEncoder()
         enc.outputFormatting = [.sortedKeys, .prettyPrinted, .withoutEscapingSlashes]
         let data = try enc.encode(result)

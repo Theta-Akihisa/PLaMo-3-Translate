@@ -4,10 +4,13 @@
   compare.py summary RESULT.json             指標（E1〜E4・ガード）の中央値とパス間のばらつき
   compare.py compare BASE.json NEW.json      基準に対する比、目標・ガードの判定、G2（chrF・長さ比・空・途中切れ）
   compare.py g1 A.json B.json                同じプロンプト列（--replay）の出力の完全一致率
-  compare.py track1b BASE.json NEW.json REF.json [R1BASE.json]
+  compare.py track1b BASE.json NEW.json REF.json [R1BASE.json [R2BASE.json]]
                                              トラック 1b の判定（BASE = base3、REF = 改訂前の最終値 final-c、
-                                             R1BASE = R1 の基準 base3-r1。省略時は BASE）:
-                                             目標 R1/E1/E3、改訂目標のガード、文書途中の編集（REF 比 ≤ 1.05）、各ガードと G2
+                                             R1BASE = R1 の基準 base3-r1。省略時は BASE。R2BASE = R2 の基準。省略時は R1BASE）:
+                                             目標 R1/E1/E3、改訂目標のガード、文書途中の編集（REF 比 ≤ 1.05）、各ガードと G2。
+                                             R2 は目標・ガードではなく参考（metrics の R2_*）
+  compare.py r2 BASE.json NEW.json [NEW2.json ...]
+                                             R2（文書途中の段落の繰り返し編集）の中央値と基準に対する比、系列ごとの値
 
 指標の定義は docs/benchmarks/README.md（トラック 1）。計測パス（warmup でないもの）の中央値を使う。
 chrF は sacrebleu の既定（文字 6-gram、beta 2、空白を除く）と同じ定義のコーパス単位の値。
@@ -95,6 +98,23 @@ def pass_metrics(p):
         m["R1_reedit_reused"] = statistics.mean(r["reusedTokens"] for r in later)
         m["R1_first_edit_ttft"] = statistics.median(series[1]["ttft"] for series in p["repeatedEdits"])
         m["R1_original_ttft"] = statistics.median(series[0]["ttft"] for series in p["repeatedEdits"])
+    if p.get("midDocumentReedits"):
+        # 文書途中の段落の繰り返し編集: 各系列の edits[0] は文書翻訳の直後の 1 回目の編集。R2 は 2 回目以降の編集の TTFT の中央値
+        series = p["midDocumentReedits"]
+        later = [r for x in series for r in x["edits"][1:]]
+        firsts = [x["edits"][0] for x in series]
+        m["R2_mid_reedit_ttft"] = statistics.median(r["ttft"] for r in later)
+        m["R2_mid_reedit_decoded"] = statistics.mean(r["promptTokensDecoded"] for r in later)
+        m["R2_mid_reedit_reused"] = statistics.mean(r["reusedTokens"] for r in later)
+        m["R2_mid_reedit_prompt_tokens"] = statistics.mean(r["promptTokens"] for r in later)
+        m["R2_first_edit_ttft"] = statistics.median(r["ttft"] for r in firsts)
+        m["R2_first_edit_decoded"] = statistics.mean(r["promptTokensDecoded"] for r in firsts)
+        m["R2_first_edit_reused"] = statistics.mean(r["reusedTokens"] for r in firsts)
+        for x in series:
+            key = f"{x['document']}#{x['paragraph']}"
+            m[f"R2_mid_reedit_ttft[{key}]"] = statistics.median(r["ttft"] for r in x["edits"][1:])
+            m[f"R2_first_edit_ttft[{key}]"] = x["edits"][0]["ttft"]
+            m[f"R2_history_pairs[{key}]"] = x["edits"][0]["historyPairs"]
     if p.get("midEdit"):
         m["mid_edit_first_ttft"] = p["midEdit"]["ttft"]
         m["mid_edit_ttft"] = statistics.median([p["midEdit"]["ttft"]] + [r["ttft"] for r in p.get("midEditRepeats") or []])
@@ -275,16 +295,23 @@ def cmd_compare(base_path, new_path):
     print(json.dumps(compare(base_path, new_path), ensure_ascii=False, indent=1))
 
 
-def cmd_track1b(base_path, new_path, ref_path, r1_base_path=None):
+def ratio_rows(base_path, new_path, prefix):
+    """`prefix` で始まる指標の、基準 `base_path` に対する比（base3 に無い指標を、同じ基準のエンジンで測り直した結果と比べる）。"""
+    sb, sn = summary(load(base_path)), summary(load(new_path))
+    return {k: {"base": sb[k]["median"], "new": sn[k]["median"], "ratio": sn[k]["median"] / sb[k]["median"],
+                "spread_base": sb[k]["spread"], "spread_new": sn[k]["spread"], "base_file": base_path}
+            for k in sn if k.startswith(prefix) and k in sb and sb[k]["median"]}
+
+
+def cmd_track1b(base_path, new_path, ref_path, r1_base_path=None, r2_base_path=None):
     c = compare(base_path, new_path)
     rows = c["metrics"]
     if r1_base_path:
         # R1 は base3 に無い指標なので、同じ基準のエンジンで測り直した結果（base3-r1）に対する比にする
-        sb, sn = summary(load(r1_base_path)), summary(load(new_path))
-        for k in [k for k in sn if k.startswith("R1_")]:
-            if k in sb and sb[k]["median"]:
-                rows[k] = {"base": sb[k]["median"], "new": sn[k]["median"], "ratio": sn[k]["median"] / sb[k]["median"],
-                           "spread_base": sb[k]["spread"], "spread_new": sn[k]["spread"], "base_file": r1_base_path}
+        rows.update(ratio_rows(r1_base_path, new_path, "R1_"))
+    if r2_base_path or r1_base_path:
+        # R2 も同様（基準は旧エンジン・`--reuse off --history sliding`。省略時は R1 の基準のファイル）
+        rows.update(ratio_rows(r2_base_path or r1_base_path, new_path, "R2_"))
     c["targets"] = {k: {"ratio": rows[k]["ratio"], "target": t, "met": rows[k]["ratio"] <= t}
                     for k, t in TARGETS_1B.items() if k in rows}
     for k, t in REVISED.items():
@@ -301,6 +328,25 @@ def cmd_track1b(base_path, new_path, ref_path, r1_base_path=None):
     c["all_targets_met"] = all(v["met"] for v in c["targets"].values())
     c["all_guards_ok"] = all(v["ok"] for v in c["guards"].values())
     print(json.dumps(c, ensure_ascii=False, indent=1))
+
+
+def cmd_r2(base_path, *new_paths):
+    """R2 の比較表（基準と各結果の中央値・ばらつき・基準に対する比）。"""
+    sb = summary(load(base_path))
+    out = {"base": {"file": base_path, "label": load(base_path).get("label")}, "results": []}
+    for path in new_paths:
+        sn = summary(load(path))
+        rows = {}
+        for k in sn:
+            if k.startswith("R2_"):
+                row = {"new": sn[k]["median"], "spread_new": sn[k]["spread"]}
+                if k in sb:
+                    row["base"] = sb[k]["median"]
+                    if sb[k]["median"]:
+                        row["ratio"] = sn[k]["median"] / sb[k]["median"]
+                rows[k] = row
+        out["results"].append({"file": path, "label": load(path).get("label"), "metrics": rows})
+    print(json.dumps(out, ensure_ascii=False, indent=1))
 
 
 def cmd_g1(a_path, b_path):
@@ -320,4 +366,5 @@ def cmd_g1(a_path, b_path):
 
 if __name__ == "__main__":
     cmd, *args = sys.argv[1:]
-    {"summary": cmd_summary, "compare": cmd_compare, "g1": cmd_g1, "track1b": cmd_track1b}[cmd](*args)
+    {"summary": cmd_summary, "compare": cmd_compare, "g1": cmd_g1, "track1b": cmd_track1b,
+     "r2": cmd_r2}[cmd](*args)
