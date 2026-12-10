@@ -112,14 +112,25 @@ public enum PDFTextReflow {
 
     // MARK: - 行の連結
 
-    static func paragraphs(fromLines raw: [String]) -> String {
-        let lines = raw.map { $0.trimmingCharacters(in: .whitespaces) }
-        let nonEmpty = lines.filter { !$0.isEmpty }
-        guard !nonEmpty.isEmpty else { return "" }
+    /// 段落の組み立てに使う 1 行分の情報
+    struct Line {
+        var text: String        // 前後の空白を除いた行
+        var indented: Bool      // 行頭が全角空白（日本語の段落の字下げ）
+        var width: Double       // 推定の行幅（em）
+    }
 
-        // 本文の行の長さの目安（短い行 = 段落の最終行・見出しとみなす）
-        let lengths = nonEmpty.map(\.count).sorted()
-        let typical = lengths[min(lengths.count - 1, lengths.count * 3 / 4)]
+    static func paragraphs(fromLines raw: [String]) -> String {
+        // nil = 空行（段落の区切り）
+        let lines: [Line?] = raw.map { r in
+            let t = r.trimmingCharacters(in: .whitespaces)
+            guard !t.isEmpty else { return nil }
+            // 全角空白は .whitespaces に含まれるので、取り除く前に字下げを調べる
+            let indented = r.drop(while: { $0 == " " || $0 == "\t" }).first == "\u{3000}"
+            return Line(text: t, indented: indented, width: width(t))
+        }
+        let present = lines.compactMap { $0 }
+        guard !present.isEmpty else { return "" }
+        let capacity = lineCapacity(present.map(\.width))
 
         var paragraphs: [String] = []
         var current = ""
@@ -128,37 +139,110 @@ public enum PDFTextReflow {
             if !p.isEmpty { paragraphs.append(p) }
             current = ""
         }
-
-        for (i, line) in lines.enumerated() {
-            if line.isEmpty { flush(); continue }
-            if current.isEmpty {
-                current = line
-            } else {
-                current = join(current, line)
-            }
-            let next = i + 1 < lines.count ? lines[i + 1] : ""
-            if endsParagraph(line, next: next, typical: typical) { flush() }
+        for (i, l) in lines.enumerated() {
+            guard let line = l else { flush(); continue }
+            current = current.isEmpty ? line.text : join(current, line.text)
+            guard i + 1 < lines.count, let next = lines[i + 1] else { flush(); continue }
+            let after = i + 2 < lines.count ? lines[i + 2] : nil
+            if endsParagraph(line, next: next, after: after, capacity: capacity) { flush() }
         }
         flush()
         return paragraphs.joined(separator: "\n\n")
     }
 
-    /// 行末で段落が終わるか
-    static func endsParagraph(_ line: String, next: String, typical: Int) -> Bool {
-        guard !next.isEmpty else { return true }
-        if isListItem(next) || isHeading(next) || isHeading(line) { return true }
-        let length = Double(line.count), t = Double(typical)
-        // 文末記号で終わり、本文の行より少し短い → 段落の最終行
-        if let last = line.last, "。．.!?！？:：」』)）".contains(last), length < t * 0.85 { return true }
-        // かなり短く、次の行が大文字・CJK で始まる → 見出しや段落の区切り
-        if length < t * 0.7, let first = next.first, first.isUppercase || isCJK(first) { return true }
+    /// 本文の 1 行に入る幅の目安：行幅の 80 パーセンタイル（短い最終行・見出しを除いた本文の行の幅に近い）
+    static func lineCapacity(_ widths: [Double]) -> Double {
+        let sorted = widths.sorted()
+        return sorted[min(sorted.count - 1, Int(Double(sorted.count) * 0.8))]
+    }
+
+    /// 次の行の最初の語がこの行に収まる余白が残っているか。
+    /// 収まるのに改行されている → 行の長さではなく段落の終わり（見出し・短い行）で改行されている。
+    /// 右端がそろっていない文書でも成り立つので、行の長さだけで判断するより誤りが少ない。
+    static let fitSlack = 0.03
+
+    static func nextWordFits(_ line: Line, _ next: Line, capacity: Double) -> Bool {
+        let word = firstWord(next.text)
+        let gap = isCJK(line.text.last ?? " ") || isCJK(word.first ?? " ") ? 0 : spaceWidth
+        return line.width + gap + width(word) <= capacity * (1 - fitSlack)
+    }
+
+    /// 行末で段落が終わるか（`line` の次に `next`、さらに `after` が続く）
+    static func endsParagraph(_ line: Line, next: Line, after: Line?, capacity: Double) -> Bool {
+        // 全角空白の字下げは日本語の段落の始まり
+        if next.indented { return true }
+        if let b = next.text.first, "•●◦▪■".contains(b) { return true }
+        // 単語の途中のハイフネーション（次の行が小文字で始まる）→ 段落の途中
+        if endsWithWordHyphen(line.text), next.text.first?.isLowercase == true { return false }
+        if nextWordFits(line, next, capacity: capacity) { return true }
+        // ここから先は行が右端まで埋まっている（段落の途中か、最終行がちょうど埋まった）
+        guard endsSentence(line.text) else { return false }
+        // 文で終わる行の次に、箇条書きの記号・図表の番号・独立した短い行（見出し）が来たら区切る
+        if isListItem(next.text) || isCaption(next.text) { return true }
+        if isStandaloneShortLine(next, after: after, capacity: capacity) { return true }
         return false
     }
 
-    /// "2 Method" "3.1 Results" "第2章 …" のような番号付き見出し
-    static func isHeading(_ line: String) -> Bool {
-        guard line.count <= 40, let last = line.last, !"。．.!?！？,、".contains(last) else { return false }
-        return line.range(of: #"^(\d+(\.\d+)*|第\d+[章節])\s*\S"#, options: .regularExpression) != nil
+    /// 見出しのような 1 行だけの短い行（文末記号で終わらず、次の行の語が入る余白がある）
+    static func isStandaloneShortLine(_ line: Line, after: Line?, capacity: Double) -> Bool {
+        guard line.width < capacity * 0.7, !endsSentence(line.text), !line.text.hasSuffix(",") else { return false }
+        guard let after = after else { return true }
+        return nextWordFits(line, after, capacity: capacity)
+    }
+
+    static func endsSentence(_ s: String) -> Bool {
+        guard let last = s.last else { return false }
+        return "。．.!?！？:：」』".contains(last)
+    }
+
+    static func endsWithWordHyphen(_ s: String) -> Bool {
+        let chars = Array(s.suffix(2))
+        return chars.count == 2 && "-\u{2010}\u{00AD}".contains(chars[1]) && chars[0].isLetter
+    }
+
+    /// "Figure 2:" "Fig. 3" "Table 1." "図1" "表 2" で始まる図表の説明
+    static func isCaption(_ s: String) -> Bool {
+        s.range(of: #"^(Figure|Fig\.|Table|図|表)\s*\d+"#, options: .regularExpression) != nil
+    }
+
+    /// 次の行の先頭の「これ以上分けられない」まとまり：英数字は空白（または語中のハイフン）まで、
+    /// 日本語は 1 文字（行頭に置けない句読点・閉じ括弧が続く場合はそれも含める）
+    static func firstWord(_ s: String) -> String {
+        guard let first = s.first else { return "" }
+        if isCJK(first) {
+            var w = String(first)
+            for ch in s.dropFirst() {
+                guard "、。，．」』）】〕〉》ー・？！ぁぃぅぇぉっゃゅょァィゥェォッャュョ".contains(ch) else { break }
+                w.append(ch)
+            }
+            return w
+        }
+        var w = ""
+        for ch in s {
+            if ch == " " || isCJK(ch) { break }
+            w.append(ch)
+            if ch == "-" && w.count > 1 { break }
+        }
+        return w
+    }
+
+    static let spaceWidth = 0.28
+
+    /// 文字幅の大まかな推定（em）。プロポーショナルフォントの行の幅を比べるためのもので、厳密である必要はない
+    static func width(_ s: String) -> Double {
+        var w = 0.0
+        for ch in s {
+            if isCJK(ch) { w += 1.0; continue }
+            switch ch {
+            case " ": w += spaceWidth
+            case "i", "l", "j", "t", "f", "I", ".", ",", ";", ":", "'", "!", "|", "(", ")", "[", "]": w += 0.3
+            case "r", "-", "\"", "/", "s": w += 0.4
+            case "m", "w", "M", "W": w += 0.85
+            default:
+                if ch.isUppercase { w += 0.68 } else { w += 0.52 }
+            }
+        }
+        return w
     }
 
     /// 2 行をつなぐ。英語は空白でつなぎ、行末のハイフネーションは外す。日本語・中国語は空白を入れない。
@@ -182,11 +266,11 @@ public enum PDFTextReflow {
         }
     }
 
+    /// 箇条書きの項目の始まり："•" "-" "1." "2)" "(3)" "[4]" "（5）" "6．" "①" "・"
     static func isListItem(_ line: String) -> Bool {
         guard let first = line.first else { return false }
-        if "•・●◦▪■-–*".contains(first) { return true }
-        // "1." "2)" "(3)" など
-        let head = line.prefix(4)
-        return head.range(of: #"^\(?\d{1,2}[.)）]"#, options: .regularExpression) != nil
+        if "•●◦▪■・※".contains(first) { return true }
+        return line.range(of: #"^([-–*]\s|\(?\d{1,3}[.)]\s|\[\d{1,3}\]\s|（\d{1,3}）|\d{1,3}．|[①-⑳])"#,
+                          options: .regularExpression) != nil
     }
 }
