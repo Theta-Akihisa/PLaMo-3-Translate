@@ -1,0 +1,41 @@
+Offline-First Sync in the Kestrel Field Notebook
+
+Kestrel is a notebook app for ecologists who record observations in places without a reliable network. Every entry is written to a local database first, and the app later reconciles its changes with a shared server. This document explains how that reconciliation works and why we chose the current design.
+
+Design goals
+
+We had three goals. First, recording an observation must never wait for the network. Second, two researchers editing the same site record on different days should not silently overwrite each other. Third, a sync that is interrupted halfway, for example when a tablet runs out of battery, must be safe to resume.
+
+Each record carries a version vector instead of a single timestamp. The vector maps a device identifier to the number of edits that device has made to the record. Comparing two vectors tells us whether one edit happened after the other or whether they were made concurrently.
+
+Clocks on field devices are unreliable. Tablets that spend weeks without a network connection can drift by several minutes, and some users change the time zone manually when they travel. Ordering edits by wall-clock time would therefore produce surprising results, which is the main reason we avoided last-writer-wins.
+
+When the vectors show that two edits are concurrent, Kestrel merges them field by field. If the two devices changed different fields, both changes are kept. If they changed the same field, the record is marked as conflicted and both values are shown to the user, who decides which one to keep.
+
+Free-text notes are handled differently. Because researchers often append short remarks to the same note, we store notes as a sequence of paragraphs with stable identifiers. Concurrent appends are simply interleaved by their creation order, and only edits to the same paragraph produce a conflict.
+
+The sync protocol
+
+A sync session starts with the client sending a compact summary of the version vectors it already knows. The server replies with every change the client has not seen, in batches of at most five hundred records. The client applies each batch inside a single database transaction.
+
+After the download phase, the client uploads its own pending changes. The server assigns each accepted change a sequence number and returns it to the client. Changes that the server rejects, for instance because they reference a deleted site, are kept locally and listed on the sync screen with an explanation.
+
+Resuming an interrupted session is straightforward because both phases are idempotent. The client remembers the last sequence number it has applied, and the server ignores uploads whose change identifiers it has already stored. Repeating a batch therefore never duplicates data.
+
+Photos and audio clips
+
+Attachments are much larger than records, so they travel on a separate queue. The record only stores a content hash, and the file itself is uploaded when the device is connected to Wi-Fi and has more than thirty percent battery remaining.
+
+Because attachments are addressed by their hash, the same photo attached to two records is uploaded only once. On the server, a nightly job removes files that are no longer referenced by any record and are older than ninety days.
+
+Testing the merge logic
+
+Merge bugs are hard to reproduce in the field, so most of our testing happens in a simulator. The simulator creates several virtual devices, applies random edits to a shared set of records, and connects the devices to the server in a random order.
+
+After every simulated session, we check three properties: all devices eventually hold the same data, no edit disappears without being reported as a conflict, and the number of stored versions stays within a fixed bound. A failing run prints the random seed so that the exact sequence can be replayed.
+
+Known limitations
+
+Deleting a site while another researcher is still adding observations to it remains awkward. At present the observations are moved to a holding area, and an administrator has to assign them to a new site by hand. We plan to make this step part of the regular conflict screen in a future release.
+
+Finally, the summary that starts each session grows with the number of devices. For teams with more than about two hundred tablets, it becomes noticeably slow to transmit, and we are evaluating a compressed format for large deployments.

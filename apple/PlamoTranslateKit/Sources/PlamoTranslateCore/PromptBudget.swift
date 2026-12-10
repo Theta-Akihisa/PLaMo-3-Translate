@@ -12,11 +12,16 @@ public enum PromptBudget {
     ///
     /// history を全て落としても収まらない場合は history なしのリクエストを返す
     /// （プロンプト自体が収まらなければ、推論側が `promptTooLong` を投げる）。
-    /// - Parameter countTokens: プロンプト文字列のトークン数（BOS を含む、推論時と同じ数え方）。
+    /// - Parameters:
+    ///   - trimTo: 全件が収まらないとき、まず直近この件数（`HistoryWindow.limit`）まで一度に縮めて試す。
+    ///     古い順に 1 件ずつ削るとリクエストごとに件数が変わり、プロンプトの先頭（KV キャッシュの再利用）が
+    ///     崩れるため。それでも収まらなければ、その件数以下で収まる最大件数にする。nil なら従来どおり最大件数。
+    ///   - countTokens: プロンプト文字列のトークン数（BOS を含む、推論時と同じ数え方）。
     public static func fitHistory(
         _ request: TranslationRequest,
         contextLength: Int,
         maxTokens: Int,
+        trimTo: Int? = nil,
         countTokens: (String) async throws -> Int
     ) async throws -> TranslationRequest {
         let all = request.history
@@ -34,8 +39,13 @@ public enum PromptBudget {
         }
 
         if try await countTokens(PFML3.buildPrompt(request)) <= limit { return request }
+        var upper = all.count - 1
+        if let k = trimTo, k >= 0, k < all.count {
+            if try await countTokens(PFML3.buildPrompt(with(k))) <= limit { return with(k) }
+            upper = k - 1
+        }
         // history の件数に対してトークン数は単調増加なので、収まる最大件数を二分探索する。
-        var lo = 0, hi = all.count - 1, best = 0
+        var lo = 0, hi = upper, best = 0
         while lo <= hi {
             let mid = (lo + hi) / 2
             if try await countTokens(PFML3.buildPrompt(with(mid))) <= limit {

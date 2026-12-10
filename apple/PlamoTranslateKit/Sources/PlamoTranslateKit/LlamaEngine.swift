@@ -37,6 +37,36 @@ public enum CompletionEvent: Sendable {
     case finished(FinishReason)
 }
 
+/// `LlamaEngine` の累積カウンタ（計測・テスト用。加算のみで、推論の挙動には影響しない）。
+public struct EngineStats: Sendable, Equatable {
+    /// `run` を開始したリクエスト数（プロンプトのトークナイズまで進んだもの）
+    public var requests = 0
+    /// トークナイズしたプロンプトのトークン数の合計（BOS を含む）
+    public var promptTokens = 0
+    /// `llama_decode` に渡したプロンプトトークン数の合計
+    public var promptTokensDecoded = 0
+    /// 前回までの KV キャッシュから再利用したプロンプトトークン数の合計
+    public var reusedTokens = 0
+    /// サンプリングした（EOG 以外の）生成トークン数の合計
+    public var generatedTokens = 0
+
+    public init() {}
+}
+
+/// 前回までのリクエストの KV キャッシュをどう再利用するか。
+public enum PromptCacheReuse: String, Sendable, CaseIterable {
+    /// 再利用しない（毎回 KV を破棄してプロンプト全体を decode する）
+    case off
+    /// 新しいプロンプトと先頭が一致する部分（最長共通接頭辞）をすべて再利用する。decode 量は最小だが、
+    /// バッチの分け方（と生成時の 1 トークンずつの decode）が全体 decode と変わるため、浮動小数点の丸めが変わり、
+    /// greedy でも出力が全体 decode と食い違うことがある
+    case prefix
+    /// 一致する部分のうち、全体 decode と同じ分け方（`n_ubatch` 単位の完全なブロック）で
+    /// プロンプトとして計算済みのものだけを再利用する。続きもブロック境界から decode するので、
+    /// 出力は全体 decode と同じになる（同じ端末・同じ設定なら）
+    case aligned
+}
+
 /// 実行中の生成タスクの登録簿（nonisolated な `completeEvents` から使うのでロックで保護する）。
 private final class GenerationRegistry: @unchecked Sendable {
     private let lock = NSLock()
@@ -81,13 +111,35 @@ public actor LlamaEngine {
     private var released = false
     private nonisolated let registry = GenerationRegistry()
     public nonisolated let contextLength: Int
+    /// 累積カウンタ（`stats` で読む）
+    private var counters = EngineStats()
+    /// 前回までのリクエストの KV の再利用方式
+    private var promptCache: PromptCacheReuse
+    /// `n_ubatch`（`aligned` のブロックの大きさ）
+    private let microBatch: Int
+    /// KV キャッシュ（シーケンス 0、位置 0 から連続）に入っているトークン。
+    /// `llama_decode` が成功したものだけを入れる（EOG・停止文字列で終わったときの最後のトークンは
+    /// サンプリングしただけで decode していないので含まない）。
+    private var kvTokens: [llama_token] = []
+    /// `kvTokens` の先頭のうち、全体 decode と同じ分け方（位置 0 からの `microBatch` 単位の完全なブロック）で
+    /// プロンプトとして計算したトークン数（`microBatch` の倍数。生成トークンは含まない）
+    private var alignedTokens = 0
 
     /// static let は遅延・スレッドセーフに 1 回だけ評価される。
     private static let backendInitialized: Void = { llama_backend_init() }()
 
     private static func ensureBackend() { _ = backendInitialized }
 
-    public init(modelURL: URL, contextLength: Int = 8192, gpuLayers: Int32 = 99, threads: Int? = nil) throws {
+    /// `n_ubatch` の既定値（llama.cpp の既定と同じ 512）。`aligned` はこの単位でしか KV を再利用できないので、
+    /// 小さくすると再利用は増えるが（128 で、末尾を編集した段落の再送の TTFT が約 1/4）、プロンプトの decode が遅くなり、
+    /// 再利用の無いリクエスト（文書途中の編集など）が遅くなる。計測は docs/benchmarks/engine.md。
+    public static let defaultMicroBatch = 512
+
+    /// - Parameters:
+    ///   - promptCache: 直前のリクエストの KV キャッシュの再利用方式（`PromptCacheReuse`）。
+    ///   - microBatch: `n_ubatch`（プロンプトを一度に計算するトークン数）。
+    public init(modelURL: URL, contextLength: Int = 8192, gpuLayers: Int32 = 99, threads: Int? = nil,
+                promptCache: PromptCacheReuse = .aligned, microBatch: Int = LlamaEngine.defaultMicroBatch) throws {
         Self.ensureBackend()
 
         var mp = llama_model_default_params()
@@ -100,7 +152,7 @@ public actor LlamaEngine {
         var cp = llama_context_default_params()
         cp.n_ctx = UInt32(contextLength)
         cp.n_batch = UInt32(max(512, min(contextLength, 2048)))
-        cp.n_ubatch = min(cp.n_batch, 512)
+        cp.n_ubatch = min(cp.n_batch, UInt32(max(1, microBatch)))
         cp.n_threads = nThreads
         cp.n_threads_batch = nThreads
         cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO
@@ -118,6 +170,8 @@ public actor LlamaEngine {
         self.vocab = llama_model_get_vocab(m)!
         self.sampler = chain
         self.contextLength = Int(llama_n_ctx(c))
+        self.promptCache = promptCache
+        self.microBatch = Int(llama_n_ubatch(c))
     }
 
     deinit {
@@ -140,6 +194,7 @@ public actor LlamaEngine {
         for t in tasks { await t.value }
         guard !released else { return }
         released = true
+        kvTokens = []
         llama_sampler_free(sampler)
         llama_free(ctx)
         llama_model_free(model)
@@ -175,6 +230,50 @@ public actor LlamaEngine {
     }
 
     // MARK: - Public API
+
+    /// 累積カウンタ（計測・テスト用）。
+    public var stats: EngineStats { counters }
+
+    /// 累積カウンタを 0 に戻す。
+    public func resetStats() { counters = EngineStats() }
+
+    /// KV キャッシュの再利用方式を切り替える（計測・テスト用）。保持中の KV は破棄する。
+    public func setPromptCacheReuse(_ mode: PromptCacheReuse) {
+        promptCache = mode
+        if !released { clearKV() }
+    }
+
+    // MARK: - KV cache
+
+    private func clearKV() {
+        llama_memory_clear(llama_get_memory(ctx), true)
+        kvTokens.removeAll(keepingCapacity: true)
+        alignedTokens = 0
+    }
+
+    /// `tokens` を decode する前の KV を用意し、再利用できる先頭のトークン数を返す（0 なら KV は空）。
+    /// 最長共通接頭辞（LCP。`aligned` ならその中の計算済みブロック境界まで）より後ろを `llama_memory_seq_rm` で削る。
+    /// 最後のトークンは logits を得るために必ず decode し直す。削れない・先頭が欠けている（SWA の窓外を捨てた
+    /// キャッシュなど）場合は全消去する。KV のシフト（`seq_add`）は行わない。
+    private func prepareKV(for tokens: [llama_token]) -> Int {
+        guard promptCache != .off, !kvTokens.isEmpty, !tokens.isEmpty else { clearKV(); return 0 }
+        let n = min(kvTokens.count, tokens.count - 1)
+        var lcp = 0
+        while lcp < n && kvTokens[lcp] == tokens[lcp] { lcp += 1 }
+        if promptCache == .aligned {
+            lcp = min(lcp, alignedTokens) / microBatch * microBatch
+        }
+        guard lcp > 0 else { clearKV(); return 0 }
+        let mem = llama_get_memory(ctx)
+        if lcp < kvTokens.count {
+            guard llama_memory_seq_rm(mem, 0, llama_pos(lcp), -1) else { clearKV(); return 0 }
+            kvTokens.removeSubrange(lcp...)
+            alignedTokens = min(alignedTokens, lcp)
+        }
+        guard llama_memory_seq_pos_min(mem, 0) == 0,
+              llama_memory_seq_pos_max(mem, 0) == llama_pos(lcp - 1) else { clearKV(); return 0 }
+        return lcp
+    }
 
     /// テキストのトークン数（推論時と同じく BOS を含む）。プロンプトがコンテキストに収まるかの判定に使う。
     public func tokenCount(of text: String) throws -> Int {
@@ -237,6 +336,8 @@ public actor LlamaEngine {
         guard !released else { throw CancellationError() }
         try Task.checkCancellation()
         var tokens = try tokenize(prompt)
+        counters.requests += 1
+        counters.promptTokens += tokens.count
         let nCtx = Int(llama_n_ctx(ctx))
         guard tokens.count + 1 < nCtx else {
             throw LlamaEngineError.promptTooLong(promptTokens: tokens.count, contextLength: nCtx)
@@ -245,21 +346,35 @@ public actor LlamaEngine {
         // 予算 0 を空の「成功」にしない（打ち切り扱い）
         guard budget > 0 else { emit(.finished(.length)); return }
 
-        // 前回のリクエストの KV を破棄
-        llama_memory_clear(llama_get_memory(ctx), true)
+        // 前回のリクエストの KV のうち一致する先頭だけを残す（再利用しない設定なら全て破棄）
+        let reused = prepareKV(for: tokens)
+        counters.reusedTokens += reused
         llama_sampler_reset(sampler)
+        // decode に失敗した場合、KV の中身は kvTokens と一致する保証がないので破棄する
+        // （キャンセルは decode の合間でしか起きないので、そのときの KV は kvTokens と一致している）
+        var kvConsistent = true
+        defer { if !kvConsistent { clearKV() } }
 
         let nBatch = Int(llama_n_batch(ctx))
-        var decoded = 0
+        var decoded = reused
         // プロンプトを n_batch ごとに分割して投入（最後のチャンクの末尾 logits を使う）
         while decoded < tokens.count {
             try Task.checkCancellation()
             let end = min(decoded + nBatch, tokens.count)
+            kvConsistent = false
             let rc: Int32 = tokens.withUnsafeMutableBufferPointer { p in
                 let batch = llama_batch_get_one(p.baseAddress! + decoded, Int32(end - decoded))
                 return llama_decode(ctx, batch)
             }
             if rc != 0 { throw LlamaEngineError.decodeFailed(rc) }
+            kvTokens.append(contentsOf: tokens[decoded..<end])
+            kvConsistent = true
+            // n_batch は n_ubatch の倍数なので、位置 0（またはブロック境界）から続けて decode した
+            // 完全なブロックは全体 decode と同じ分け方で計算されている
+            if alignedTokens == decoded && decoded % microBatch == 0 {
+                alignedTokens = end / microBatch * microBatch
+            }
+            counters.promptTokensDecoded += end - decoded
             decoded = end
         }
 
@@ -272,16 +387,20 @@ public actor LlamaEngine {
             let token = llama_sampler_sample(sampler, ctx, -1)
             if llama_vocab_is_eog(vocab, token) { reason = .stop; break }
             generated += 1
+            counters.generatedTokens += 1
             let text = decoder.feed(piece(token))
             if !text.isEmpty { emit(.text(text)) }
             if decoder.isStopped { emit(.finished(.stop)); return }
             if generated >= budget { break }   // 予算切れ（reason は .length のまま）
 
             var t = token
+            kvConsistent = false
             let rc: Int32 = withUnsafeMutablePointer(to: &t) { p in
                 llama_decode(ctx, llama_batch_get_one(p, 1))
             }
             if rc != 0 { throw LlamaEngineError.decodeFailed(rc) }
+            kvTokens.append(token)
+            kvConsistent = true
         }
         let rest = decoder.flush()
         if !rest.isEmpty { emit(.text(rest)) }

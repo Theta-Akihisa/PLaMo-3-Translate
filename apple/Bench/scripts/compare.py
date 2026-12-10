@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+"""plamo-bench の結果 JSON を集計・比較する（標準ライブラリのみ）。
+
+  compare.py summary RESULT.json             指標（E1〜E4・ガード）の中央値とパス間のばらつき
+  compare.py compare BASE.json NEW.json      基準に対する比、目標・ガードの判定、G2（chrF・長さ比・空・途中切れ）
+  compare.py g1 A.json B.json                同じプロンプト列（--replay）の出力の完全一致率
+
+指標の定義は docs/benchmarks/README.md（トラック 1）。計測パス（warmup でないもの）の中央値を使う。
+chrF は sacrebleu の既定（文字 6-gram、beta 2、空白を除く）と同じ定義のコーパス単位の値。
+参照訳は apple/Bench/corpus/*.ref.txt（コーパスと同時に作成した人手訳）。
+"""
+import json
+import os
+import re
+import statistics
+import sys
+from collections import Counter
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CORPUS = os.path.join(HERE, "..", "corpus")
+
+TARGETS = {  # 基準値に対する比の上限（README）
+    "E1_prompt_tokens_per_doc": 0.40,
+    "E2_doc_seconds": 0.60,
+    "E3_ttft_median_k4": 0.35,
+    "E4_edit_ttft": 0.30,
+}
+
+
+def load(path):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def measured(result):
+    return [p for p in result["passes"] if not p["warmup"]]
+
+
+def gen_tps(requests):
+    toks = sum(r["generatedTokens"] - 1 for r in requests if r["generatedTokens"] >= 2)
+    secs = sum(r["genSeconds"] for r in requests if r["generatedTokens"] >= 2)
+    return toks / secs if secs > 0 else None
+
+
+def pass_metrics(p):
+    # 初期版（繰り返しなし）の結果ファイルも読めるようにする
+    for one, many in (("cold", "colds"), ("editEdited", "editEditeds"), ("editOriginal", "editOriginals")):
+        if p.get(one) and not p.get(many):
+            p[many] = [p[one]]
+    docs = p["documents"]
+    paras = [r for d in docs for r in d["paragraphs"]]
+    m = {
+        "E1_prompt_tokens_per_doc": statistics.mean(d["promptTokensDecoded"] for d in docs),
+        "E2_doc_seconds": statistics.mean(d["seconds"] for d in docs),
+        "E3_ttft_median_k4": statistics.median(r["ttft"] for r in paras if r["index"] >= 3),
+        "doc_gen_tps": gen_tps(paras),
+        "reused_tokens_per_doc": statistics.mean(d["reusedTokens"] for d in docs),
+        "prompt_tokens_per_doc": statistics.mean(d["promptTokens"] for d in docs),
+        "ttft_median_all": statistics.median(r["ttft"] for r in paras),
+    }
+    for d in docs:
+        m[f"seconds[{d['id']}]"] = d["seconds"]
+        m[f"decoded[{d['id']}]"] = d["promptTokensDecoded"]
+    if p.get("editEditeds"):
+        # 1 回目（直前が文書の最後の段落）と 2 回目以降（直前が編集前の段落）を含めた中央値
+        m["E4_edit_ttft"] = statistics.median(r["ttft"] for r in p["editEditeds"])
+        m["E4_edit_decoded"] = p["editEditeds"][0]["promptTokensDecoded"]
+        m["edit_original_ttft_first"] = p["editOriginals"][0]["ttft"]
+    if p.get("colds"):
+        m["cold_ttft"] = statistics.median(r["ttft"] for r in p["colds"])
+        m["cold_gen_tps"] = statistics.median(r["genTokensPerSecond"] for r in p["colds"])
+    if p.get("midEdit"):
+        m["mid_edit_ttft"] = statistics.median([p["midEdit"]["ttft"]] + [r["ttft"] for r in p.get("midEditRepeats") or []])
+        m["mid_edit_seconds"] = p["midEdit"]["seconds"]
+        m["mid_edit_decoded"] = p["midEdit"]["promptTokensDecoded"]
+    return m
+
+
+def summary(result):
+    per = [pass_metrics(p) for p in measured(result)]
+    out = {}
+    for k in per[0]:
+        vals = [m[k] for m in per if m.get(k) is not None]
+        if not vals:
+            continue
+        med = statistics.median(vals)
+        spread = (max(vals) - min(vals)) / med if med else 0.0
+        out[k] = {"median": med, "spread": spread, "values": vals}
+    if result.get("peakRssAnonKiB"):
+        out["peak_rss_anon_mib"] = {"median": result["peakRssAnonKiB"] / 1024, "spread": 0.0, "values": []}
+    if result.get("peakRSSKiB"):
+        out["peak_rss_mib"] = {"median": result["peakRSSKiB"] / 1024, "spread": 0.0, "values": []}
+    return out
+
+
+# ---- G2 -----------------------------------------------------------------
+
+def paragraphs(text):
+    """TextSegmenter と同じく空白のみの行で区切った、空白以外を含む段落。"""
+    out, cur = [], []
+    for line in re.split(r"\r\n|\r|\n", text):
+        if line.strip(" \t　") == "":
+            if cur:
+                out.append("\n".join(cur))
+                cur = []
+        else:
+            cur.append(line)
+    if cur:
+        out.append("\n".join(cur))
+    return out
+
+
+def ngrams(s, n):
+    s = re.sub(r"\s+", "", s)
+    return Counter(s[i:i + n] for i in range(len(s) - n + 1))
+
+
+def chrf(hyps, refs, order=6, beta=2.0):
+    stats = [[0, 0, 0] for _ in range(order)]
+    for h, r in zip(hyps, refs):
+        for n in range(1, order + 1):
+            hc, rc = ngrams(h, n), ngrams(r, n)
+            stats[n - 1][0] += sum(hc.values())
+            stats[n - 1][1] += sum(rc.values())
+            stats[n - 1][2] += sum((hc & rc).values())
+    eps, f2, score, eff = 1e-16, beta ** 2, 0.0, 0
+    for nh, nr, nm in stats:
+        prec = nm / nh if nh > 0 else eps
+        rec = nm / nr if nr > 0 else eps
+        denom = f2 * prec + rec
+        score += (1 + f2) * prec * rec / denom if denom > 0 else eps
+        if nh > 0 and nr > 0:
+            eff += 1
+    return 100 * score / eff if eff else 0.0
+
+
+def outputs(result):
+    """最後の計測パスの文書ごとの出力（段落順）。"""
+    p = measured(result)[-1]
+    return {d["id"]: [r["output"] for r in d["paragraphs"]] for d in p["documents"]}, p
+
+
+def references():
+    with open(os.path.join(CORPUS, "corpus.json"), encoding="utf-8") as f:
+        corpus = json.load(f)
+    refs = {}
+    for d in corpus["documents"]:
+        if d.get("reference"):
+            with open(os.path.join(CORPUS, d["reference"]), encoding="utf-8") as f:
+                refs[d["id"]] = paragraphs(f.read())
+    return refs
+
+
+def quality(result):
+    outs, p = outputs(result)
+    refs = references()
+    hyps, rs = [], []
+    per_doc = {}
+    for doc_id, o in outs.items():
+        r = refs[doc_id]
+        assert len(r) == len(o), f"{doc_id}: {len(o)} outputs vs {len(r)} references"
+        per_doc[doc_id] = chrf(o, r)
+        hyps += o
+        rs += r
+    paras = [r for d in p["documents"] for r in d["paragraphs"]]
+    return {
+        "chrf": chrf(hyps, rs),
+        "chrf_per_doc": per_doc,
+        "empty": sum(1 for r in paras if not r["output"].strip()),
+        "truncated": sum(1 for r in paras if r["truncated"]),
+        "paragraphs": len(paras),
+    }
+
+
+# ---- commands -----------------------------------------------------------
+
+def fmt(v):
+    return f"{v:.4g}" if isinstance(v, float) else str(v)
+
+
+def cmd_summary(path):
+    r = load(path)
+    s = summary(r)
+    q = quality(r)
+    print(json.dumps({"label": r.get("label"), "config": r.get("config"), "metrics": s, "quality": q},
+                     ensure_ascii=False, indent=1))
+
+
+def cmd_compare(base_path, new_path):
+    base, new = load(base_path), load(new_path)
+    sb, sn = summary(base), summary(new)
+    qb, qn = quality(base), quality(new)
+    rows = {}
+    for k in sb:
+        if k in sn and sb[k]["median"]:
+            rows[k] = {"base": sb[k]["median"], "new": sn[k]["median"],
+                       "ratio": sn[k]["median"] / sb[k]["median"],
+                       "spread_base": sb[k]["spread"], "spread_new": sn[k]["spread"]}
+    targets = {k: {"ratio": rows[k]["ratio"], "target": t, "met": rows[k]["ratio"] <= t}
+               for k, t in TARGETS.items() if k in rows}
+    guards = {}
+    if "cold_ttft" in rows:
+        guards["cold_ttft_speed"] = {"ratio": 1 / rows["cold_ttft"]["ratio"], "min": 0.97,
+                                     "ok": 1 / rows["cold_ttft"]["ratio"] >= 0.97}
+    if "cold_gen_tps" in rows:
+        guards["cold_gen_tps"] = {"ratio": rows["cold_gen_tps"]["ratio"], "min": 0.97,
+                                  "ok": rows["cold_gen_tps"]["ratio"] >= 0.97}
+    if "doc_gen_tps" in rows:
+        guards["doc_gen_tps"] = {"ratio": rows["doc_gen_tps"]["ratio"], "min": 0.97,
+                                 "ok": rows["doc_gen_tps"]["ratio"] >= 0.97}
+    if "mid_edit_ttft" in rows:
+        guards["mid_edit_ttft"] = {"ratio": rows["mid_edit_ttft"]["ratio"], "max": 1.0 / 0.97,
+                                   "ok": rows["mid_edit_ttft"]["ratio"] <= 1.0 / 0.97}
+    if "peak_rss_anon_mib" in rows:
+        guards["peak_rss_anon"] = {"ratio": rows["peak_rss_anon_mib"]["ratio"], "max": 1.05,
+                                   "ok": rows["peak_rss_anon_mib"]["ratio"] <= 1.05}
+    if "peak_rss_mib" in rows:
+        guards["peak_rss"] = {"ratio": rows["peak_rss_mib"]["ratio"], "max": 1.05,
+                              "ok": rows["peak_rss_mib"]["ratio"] <= 1.05}
+    # G2: 参照訳に対する chrF の低下、空・途中切れ、基準出力との段落ごとの長さ比
+    ob, _ = outputs(base)
+    on, _ = outputs(new)
+    ratios, bad, same, total = [], [], 0, 0
+    hb, hn = [], []
+    for doc_id in ob:
+        for i, (a, b) in enumerate(zip(ob[doc_id], on.get(doc_id, []))):
+            total += 1
+            same += a == b
+            hb.append(a)
+            hn.append(b)
+            if a:
+                ratio = len(b) / len(a)
+                ratios.append(ratio)
+                if not 0.5 <= ratio <= 2.0:
+                    bad.append({"doc": doc_id, "index": i, "ratio": ratio})
+    guards["G2_chrf_drop"] = {"base": qb["chrf"], "new": qn["chrf"], "drop": qb["chrf"] - qn["chrf"],
+                              "max": 1.0, "ok": qb["chrf"] - qn["chrf"] <= 1.0,
+                              "per_doc_base": qb["chrf_per_doc"], "per_doc_new": qn["chrf_per_doc"]}
+    guards["G2_empty_truncated"] = {"base": [qb["empty"], qb["truncated"]], "new": [qn["empty"], qn["truncated"]],
+                                    "ok": qn["empty"] <= qb["empty"] and qn["truncated"] <= qb["truncated"]}
+    guards["G2_length_ratio"] = {"min": min(ratios), "max": max(ratios), "outside": bad, "ok": not bad}
+    info = {"identical_outputs": f"{same}/{total}", "chrf_new_vs_base": chrf(hn, hb)}
+    print(json.dumps({"base": base.get("label"), "new": new.get("label"), "targets": targets, "guards": guards,
+                      "metrics": rows, "info": info}, ensure_ascii=False, indent=1))
+
+
+def cmd_g1(a_path, b_path):
+    a, b = load(a_path), load(b_path)
+    ra = [r for d in a["passes"][0]["documents"] for r in d["paragraphs"]]
+    rb = [r for d in b["passes"][0]["documents"] for r in d["paragraphs"]]
+    assert len(ra) == len(rb), (len(ra), len(rb))
+    diff = [i for i, (x, y) in enumerate(zip(ra, rb)) if x["output"] != y["output"]]
+    print(json.dumps({"requests": len(ra), "identical": len(ra) - len(diff),
+                      "identical_rate": (len(ra) - len(diff)) / len(ra), "ok": (len(ra) - len(diff)) / len(ra) >= 0.99,
+                      "differing_indices": diff,
+                      "decoded_a": sum(r["promptTokensDecoded"] for r in ra),
+                      "decoded_b": sum(r["promptTokensDecoded"] for r in rb),
+                      "seconds_a": sum(r["seconds"] for r in ra), "seconds_b": sum(r["seconds"] for r in rb)},
+                     indent=1))
+
+
+if __name__ == "__main__":
+    cmd, *args = sys.argv[1:]
+    {"summary": cmd_summary, "compare": cmd_compare, "g1": cmd_g1}[cmd](*args)
