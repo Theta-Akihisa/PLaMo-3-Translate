@@ -21,7 +21,88 @@
   その代わりプロンプトの decode が CPU で 6〜10% 遅くなって、再利用の無い「文書途中の編集」がガードを破った。
   このため既定は 512 に戻し、128 は `LlamaEngine(microBatch: 128)` で選べるようにしてある。Apple の実機（Metal）での判断を勧める。
 - E2 は生成が律速（基準の時間の 66%）。プロンプトを 0 にしても 0.66〜0.69 倍までしか縮まないので、3 スレッドのままでは 0.60 は届かない。
-- 修正した目標案は「ボトルネックと目標の修正案」に記した。
+- 修正した目標案は「ボトルネックと目標の修正案」に記した。レビュー後の改訂案は次の「レビュー対応」。
+
+## レビュー対応
+
+アドバイザーのレビューを受けて、次を変更・確認した。**元の数値目標（E1 ≤ 0.40、E2 ≤ 0.60、E3 ≤ 0.35、E4 ≤ 0.30）は達成していない**。
+下の改訂目標は提案であり、採用するかはユーザーの判断待ち。
+
+### 変更点
+
+- **キャンセルで decode を途中で止める**: `LlamaEngine` がコンテキストに `llama_set_abort_callback` を設定する。リクエストごとの
+  キャンセル用トークン（ロックで守った Bool）を `completeEvents` のタスクのキャンセル（`withTaskCancellationHandler`）で立て、
+  コールバックは実行中のリクエストのトークンを見る。コールバックには、エンジンが強参照で持つ小さな final class への
+  `Unmanaged` の非保持ポインタだけを渡す（キャプチャなし、循環参照なし）。中断された `llama_decode` は 2 を返し、
+  そのときは `CancellationError` を投げて、従来どおり KV を全消去する（`kvConsistent = false` → `clearKV`）。
+  Kit は Swift 5 モードで警告 0、`-strict-concurrency=complete` でも警告 0。
+- **`Translator.load(model:quant:contextLength:promptCache:microBatch:)`**: エンジンの `promptCache` / `microBatch` をアプリから選べるようにした
+  （既定値はエンジンと同じ `LlamaEngine.defaultPromptCache`（`.aligned`）／ `defaultMicroBatch`（512）。UI は変えていない）。
+- **スレッド数の既定（Apple のみ）**: `threads` を省略したとき、`#if canImport(Darwin)` で `sysctlbyname("hw.perflevel0.physicalcpu")`
+  （性能コア数）を使い、取れなければ従来どおり「論理コア数 − 1」（1〜8 に丸めるのも従来どおり）。Linux の動作と計測条件（3 スレッドを明示）は変わらない。
+
+### G1（n_ubatch 512・長いプロンプト）
+
+結合テスト `EngineKVTests.testAligned512LongPromptsMatchFullDecode`（既定の n_ubatch 512、n_ctx 4096、3 スレッド、greedy、
+生成 80 トークン）。512 トークンを超える文脈・history・入力で、再利用が実際に起きる 600〜1500 トークンのプロンプトを 28 件作り、
+`.aligned` で送ったあと同じプロンプト列を `.off` で送り直して比べた。
+
+| 系列 | 内容 | 件数 | プロンプト（トークン） | 再利用 |
+| --- | --- | --- | --- | --- |
+| A | 文脈 6 段落 ＋ history 1〜2 件（`HistoryWindow.document(limit: 2)`）、英→日 | 9 | 654〜1023 | 2 件目以降 512 |
+| B | 別の文脈 6 段落 ＋ 同じ窓、逆順 | 9 | 647〜1030 | 2 件目以降 512 |
+| C | 7 段落の入力の最後の文だけを入れ替えて再送 | 10 | 659〜663 | 2 件目以降 512 |
+
+- **28/28 がバイト単位で一致**（再利用 12800 トークン／25 件。decode したプロンプトは `.aligned` 9856、`.off` 22656 トークン）。
+  所要時間は `.aligned` 145.8 秒、`.off` 179.5 秒。→ 既定の `.aligned` はそのまま（`.off` に戻す必要はない）。
+- 既定のコーパスの G1（final 構成を作り直したエンジンで記録し直したプロンプト列の再生）も **82/82（100%）**（`g1-review-off/on.json`）。
+
+### キャンセルの待ち時間
+
+`EngineKVTests.testCancelDuringLongPromptDecode`: 1622 トークンのプロンプト（n_batch 2048 の 1 回の `llama_decode` に収まる）を
+送り、300 ms 後に購読側のタスクをキャンセルして、エンジン（actor）が空くまでの時間を測った。
+
+| | プロンプト全体の decode | キャンセルからエンジンが空くまで |
+| --- | --- | --- |
+| 変更前（0f28db1 のエンジン、同じテスト） | 6659 ms | **6035 ms**（decode が終わるまで待つ） |
+| 変更後 | 6106 ms | **7 ms** |
+
+- 中断した decode は `promptTokensDecoded` に数えず、次のリクエストは KV を再利用しない（全消去済み）。
+  その次の 2 リクエストの出力は、新しく作ったエンジンの出力と一致した。
+
+### ガードの再確認（`review-a`、1 回）
+
+既定構成で `plamo-bench` を 1 回（慣らし 1 ＋ 計測 3）。比は記録済みの最終構成 `final-c` に対するもの（括弧内は基準 base3 に対する比）。
+
+| 指標 | final-c | review-a | 比 | 判定 |
+| --- | --- | --- | --- | --- |
+| 初回 TTFT | 0.199 秒 | 0.192 秒 | 速さ 1.03（1.02） | 合格（≥ 0.97） |
+| 初回の生成速度 | 20.1 tok/s | 21.4 tok/s | 1.06（1.05） | 合格 |
+| 文書の生成速度 | 19.9 tok/s | 21.9 tok/s | 1.10（1.09） | 合格 |
+| 文書途中の編集の TTFT | 0.894 秒 | 0.915 秒 | 1.02（0.98） | 合格（final-c 自体のばらつき 17% の範囲。base3 比では悪化なし） |
+| 最大メモリ（匿名） | 710 MiB | 712 MiB | 1.00 | 合格 |
+| 出力 | — | 66/66 段落が final-c と一致 | chrF 59.38 | 合格 |
+| G1（既定コーパス） | 82/82 | 82/82 | — | 合格 |
+
+base3 に対する目標指標は E1 0.739、E2 0.853、E3 0.594、E4 1.012（decode 300 トークン、再利用 0）。E2 が final-c（0.926）より
+良いのは、生成速度が全体に 5〜10% 速く出た回のため（コードの CPU 経路は変わっていない）で、改善とはみなさない。
+
+### 目標の改訂案（ユーザーの判断待ち）
+
+元の目標は未達。条件「CPU 3 スレッド・出力がビット単位で一致（G1 100%）」のもとで、既定（n_ubatch 512）について次を提案する。
+
+| ID | 元の目標 | 改訂案 | 現状（final-c / review-a） |
+| --- | --- | --- | --- |
+| E1 | ≤ 0.40 | ≤ 0.75 | 0.739 / 0.739 |
+| E2 | ≤ 0.60 | ≤ 0.93 | 0.926 / 0.853 |
+| E3 | ≤ 0.35 | ≤ 0.65 | 0.626 / 0.594 |
+| E4 | ≤ 0.30 | 対象外（n_ubatch 512 では 300 トークンの段落の再利用は 0） | 1.04 / 1.01 |
+
+- **E2 ≤ 0.60 は、スレッド数・GPU についての目標として定義し直す**（生成が律速で、3 スレッドの CPU ではプロンプトを 0 にしても届かない）。
+- **次の一手**: (1) Apple 実機（Metal）で計測する（n_ubatch 128 / 512、性能コア数のスレッド、G1）。(2) 構造に沿ったブロック decode:
+  プロンプトを「ヘッダ＋文脈」「history の各ペア」「用語集＋入力」の正準な decode 単位に分けて常に同じ区切りで decode し、
+  n_ubatch に関係なく区切り単位で再利用できるようにする。あわせて、同じ段落を何度も編集して再送したときの TTFT を測る新しい指標
+  （繰り返し編集の TTFT）を加える。
 
 ## 計測環境と方法
 
@@ -242,6 +323,8 @@ llama.cpp の CPU 計算はバッチの分け方で丸めが変わる（repack �
 - **`Translator` / `ModelStore`**: Linux では Combine / CryptoKit が無いため、`#if canImport(llama) && canImport(Combine)` などで除外して
   ビルドしている。変更した `Translator.swift` は `swiftc -parse` と、Combine の代わりの最小限の定義を使った型検査だけで確認した
   （Xcode でのビルドは未確認）。
+- **スレッド数**: Apple では既定が性能コア数（`hw.perflevel0.physicalcpu`）になった。Linux では未検証の分岐（`swiftc -parse` のみ）で、
+  実機でスレッド数と速度を確認する必要がある。`LlamaEngine(threads:)` を明示すれば従来どおり。
 - KV バッファは従来から n_ctx 分を確保済みで、保持しても最大メモリは増えていない（匿名 0.99 倍）。
 - `Translator.translateDocument` の history が「直前 3 件」から「1〜3 件を回る」に変わるので、訳文は 66 段落中 25 段落で変わる
   （chrF −0.32、文書ごとに −0.7〜0）。
@@ -273,5 +356,6 @@ swift test $F                                               # エンジンの KV
 - `iter1-reuse.json`、`iter2-window.json`、`iter3-aligned.json`、`iter4-document.json`: 各反復
 - `final-a.json` / `final-b.json`: 反復 4 の確認（n_ubatch 128）、`fix-ub256.json` / `fix-ub512.json`: n_ubatch の取り消し・比較
 - `final-c.json`: 最終構成（既定）の 2 回目
+- `review-a.json`: レビュー対応後の既定構成（ガードの再確認）、`g1-review-off.json` / `g1-review-on.json`: その G1
 - `g1-*-off.json` / `g1-*-on.json`: G1（同じプロンプト列を再利用なし／ありで再生）。iter2 は `.prefix`、iter3・iter4 は `.aligned` n_ubatch 128、final は既定
 - `llamabench-*.md`: `llama-bench` の結果（スレッド数、n_ubatch、KV の深さ）
