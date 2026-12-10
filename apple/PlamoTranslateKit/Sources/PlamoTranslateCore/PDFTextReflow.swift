@@ -7,17 +7,113 @@ import Foundation
 /// 純 Swift（Foundation のみ）なので Linux でもテスト・計測できる（`tools/pdf-bench`）。
 public enum PDFTextReflow {
     /// 文書全体（ページごとのテキスト）を段落に組み直し、段落を空行で区切って返す。
+    ///
+    /// 段落はページをまたぐことがあるので、ページごとではなく文書全体を 1 つの行の列として組み直す。
+    /// その前に、ページの上端・下端に繰り返し現れる行（柱・ページ番号）を取り除く。
     public static func paragraphs(fromPages pages: [String]) -> String {
-        pages.map { paragraphs(fromPageText: $0) }
-            .filter { !$0.isEmpty }
-            .joined(separator: "\n\n")
+        let cleaned = removePageFurniture(pages.map(lines(of:)))
+        return paragraphs(fromLines: cleaned.flatMap { $0 })
     }
 
+    /// 1 ページ分（または改行区切りの任意のテキスト）を段落に組み直す。
     public static func paragraphs(fromPageText text: String) -> String {
-        let lines = text.replacingOccurrences(of: "\r\n", with: "\n")
+        paragraphs(fromPages: [text])
+    }
+
+    static func lines(of text: String) -> [String] {
+        text.replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
             .components(separatedBy: "\n")
-            .map { $0.trimmingCharacters(in: .whitespaces) }
+    }
+
+    // MARK: - 柱・ページ番号
+
+    /// ページの端（上 2 行・下 3 行）として調べる行数
+    static let edgeTop = 2, edgeBottom = 3
+
+    /// 柱（ページ上下の見出し）・ページ番号を取り除く。
+    ///
+    /// 数字を `#` に置き換えて比べ、半数以上（2 ページ以上）のページの端に現れる行を柱とみなす
+    /// （"Page 3 of 10" "— 3 —" も同じ形になる）。1 ページに複数あっても取り除くのは端に近い 1 行だけなので、
+    /// 1 ページ目の表題が柱と同じ文言でも本文の表題は残る。ページの途中の数字だけの行（年・表の値）は残す。
+    static func removePageFurniture(_ pages: [[String]]) -> [[String]] {
+        // 空行を除いた行の位置
+        let content: [[Int]] = pages.map { page in page.indices.filter { !isBlank(page[$0]) } }
+        func edges(_ p: Int) -> [(index: Int, fromTop: Bool)] {
+            let c = content[p]
+            var out: [(Int, Bool)] = []
+            for (k, i) in c.enumerated() {
+                if k < edgeTop { out.append((i, true)) } else if k >= c.count - edgeBottom { out.append((i, false)) }
+            }
+            return out
+        }
+        var pagesWith: [String: Set<Int>] = [:]
+        var topVotes: [String: Int] = [:]
+        for p in pages.indices {
+            for (i, top) in edges(p) {
+                let sig = signature(pages[p][i])
+                pagesWith[sig, default: []].insert(p)
+                topVotes[sig, default: 0] += top ? 1 : -1
+            }
+        }
+        let n = pages.count
+        var result = pages
+        for p in pages.indices {
+            var remove = Set<Int>()
+            var done = Set<String>()
+            // 端に近い行から順に見る（上端は上から、下端は下から）
+            let ordered = edges(p).sorted { a, b in
+                let da = a.fromTop ? content[p].firstIndex(of: a.index)! : content[p].count - 1 - content[p].firstIndex(of: a.index)!
+                let db = b.fromTop ? content[p].firstIndex(of: b.index)! : content[p].count - 1 - content[p].firstIndex(of: b.index)!
+                return da < db
+            }
+            for (i, top) in ordered {
+                let line = pages[p][i]
+                let sig = signature(line)
+                guard !done.contains(sig) else { continue }
+                let count = pagesWith[sig]?.count ?? 0
+                let running = n >= 2 && count >= 2 && count * 2 >= n
+                let lonePageNumber = n == 1 && isPageNumber(line)
+                guard running || lonePageNumber else { continue }
+                // 柱が主に上端にあるなら上端の行だけ、下端なら下端の行だけを取り除く
+                let votes = topVotes[sig] ?? 0
+                if votes > 0 && !top || votes < 0 && top { continue }
+                remove.insert(i)
+                done.insert(sig)
+            }
+            result[p] = pages[p].enumerated().filter { !remove.contains($0.offset) }.map(\.element)
+        }
+        return result
+    }
+
+    /// 柱の比較用：数字を # にし、空白をまとめ、小文字にする
+    static func signature(_ line: String) -> String {
+        var s = ""
+        var lastSpace = false
+        for ch in line.trimmingCharacters(in: .whitespaces) {
+            if ch.isNumber { if !s.hasSuffix("#") { s.append("#") }; lastSpace = false; continue }
+            if ch.isWhitespace { if !lastSpace { s.append(" ") }; lastSpace = true; continue }
+            s.append(contentsOf: ch.lowercased())
+            lastSpace = false
+        }
+        return s
+    }
+
+    static func isBlank(_ line: String) -> Bool {
+        line.trimmingCharacters(in: .whitespaces).isEmpty
+    }
+
+    /// "12" "- 3 -" "— 3 —" "Page 3" "3 / 10" "Page 3 of 10" "p. 3" のようなページ番号だけの行
+    static func isPageNumber(_ line: String) -> Bool {
+        let t = line.trimmingCharacters(in: .whitespaces)
+        return t.range(of: #"^[-–—\s]*((page|p\.)\s*)?\d{1,4}(\s*(/|of)\s*\d{1,4})?[-–—\s]*$"#,
+                       options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    // MARK: - 行の連結
+
+    static func paragraphs(fromLines raw: [String]) -> String {
+        let lines = raw.map { $0.trimmingCharacters(in: .whitespaces) }
         let nonEmpty = lines.filter { !$0.isEmpty }
         guard !nonEmpty.isEmpty else { return "" }
 
@@ -35,7 +131,6 @@ public enum PDFTextReflow {
 
         for (i, line) in lines.enumerated() {
             if line.isEmpty { flush(); continue }
-            if isPageNumber(line) { continue }
             if current.isEmpty {
                 current = line
             } else {
@@ -85,11 +180,6 @@ public enum PDFTextReflow {
                 return false
             }
         }
-    }
-
-    static func isPageNumber(_ line: String) -> Bool {
-        let t = line.trimmingCharacters(in: CharacterSet(charactersIn: "-–— "))
-        return !t.isEmpty && t.count <= 4 && t.allSatisfy(\.isNumber)
     }
 
     static func isListItem(_ line: String) -> Bool {
