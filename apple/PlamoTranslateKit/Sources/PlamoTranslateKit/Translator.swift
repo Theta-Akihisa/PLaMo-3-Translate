@@ -149,9 +149,11 @@ public final class Translator: ObservableObject {
 
     /// 1 リクエスト（1 セグメント）を翻訳し、テキスト差分をストリームする。
     /// 先頭の空白は取り除く。末尾の空白・停止文字列は差分には含まれない（停止文字列は保留して捨てる）。
-    /// `request.history` はコンテキストに収まるよう古いものから削る。
+    /// `request.history` はコンテキストに収まるよう古いものから削る（`historyTrimTarget` があれば、
+    /// まずその件数まで一度に縮める。`PromptBudget.fitHistory(trimTo:)`）。
     /// 出力がトークン上限で切れた場合は、全差分を流したあと `TranslatorError.outputTruncated` を投げて終わる。
-    public func translate(_ request: TranslationRequest, maxTokens: Int = 2048) -> AsyncThrowingStream<String, Error> {
+    public func translate(_ request: TranslationRequest, maxTokens: Int = 2048,
+                          historyTrimTarget: Int? = nil) -> AsyncThrowingStream<String, Error> {
         guard let engine else {
             return AsyncThrowingStream { $0.finish(throwing: TranslatorError.noModel) }
         }
@@ -163,7 +165,8 @@ public final class Translator: ObservableObject {
                 var started = false
                 var reason: FinishReason?
                 do {
-                    let fitted = try await Self.fitHistory(request, engine: engine, maxTokens: maxTokens)
+                    let fitted = try await Self.fitHistory(request, engine: engine, maxTokens: maxTokens,
+                                                           trimTo: historyTrimTarget)
                     let prompt = try PFML3.buildPrompt(fitted)
                     for try await event in engine.completeEvents(prompt: prompt, maxTokens: maxTokens, stop: PFML3.stopStrings) {
                         switch event {
@@ -194,9 +197,10 @@ public final class Translator: ObservableObject {
 
     /// history があれば、プロンプト + 生成用の予約がコンテキストに収まるまで古い順に削る。
     private nonisolated static func fitHistory(_ request: TranslationRequest, engine: LlamaEngine,
-                                               maxTokens: Int) async throws -> TranslationRequest {
+                                               maxTokens: Int, trimTo: Int?) async throws -> TranslationRequest {
         guard !request.history.isEmpty else { return request }
-        return try await PromptBudget.fitHistory(request, contextLength: engine.contextLength, maxTokens: maxTokens) {
+        return try await PromptBudget.fitHistory(request, contextLength: engine.contextLength, maxTokens: maxTokens,
+                                                 trimTo: trimTo) {
             try await engine.tokenCount(of: $0)
         }
     }
@@ -209,8 +213,10 @@ public final class Translator: ObservableObject {
     }
 
     /// 文書を空行区切りの段落に分けて順に翻訳する。
-    /// `useHistory` が有効なら直前 `historyLimit` 件の（原文, 訳文）を history として渡す
-    /// （コンテキストに収まらない分は古い順に削る）。
+    /// `useHistory` が有効なら直前の（原文, 訳文）を最大 `historyLimit` 件、history として渡す。
+    /// history は `HistoryWindow.document`: 1 件から追記のみで `historyLimit` 件まで伸ばし、超えたら直近 1 件に
+    /// 一度に縮める（伸びている間はプロンプトの先頭が前の段落と一致するので、エンジンが KV キャッシュを再利用できる）。
+    /// コンテキストに収まらない場合は、まず 1 件まで縮め、それでも収まらなければ history なしにする。
     /// 各要素は「現時点で組み立て済みの全訳文」（区切りは原文のまま保持）。
     /// 出力が上限で切れた段落は途中までの訳を残して次の段落へ進み、`truncatedParagraphs` で報告する
     /// （その段落は history に加えない）。
@@ -235,7 +241,7 @@ public final class Translator: ObservableObject {
                 var reusedCount = 0
                 /// キャッシュから完了させた段落をまだ流していない
                 var hasUnsentReused = false
-                var history: [HistoryPair] = []
+                var history = HistoryWindow.document(limit: settings.historyLimit)
                 func progress(_ snapshot: DocumentAssembler.Snapshot, finished: Bool = false) -> DocumentProgress {
                     DocumentProgress(text: snapshot.text, totalParagraphs: total, completedParagraphs: done,
                                      isFinished: finished, truncatedParagraphs: truncatedCount,
@@ -244,8 +250,7 @@ public final class Translator: ObservableObject {
                 do {
                     while let src = doc.beginNextParagraph() {
                         try Task.checkCancellation()
-                        let hist = settings.useHistory && settings.historyLimit > 0
-                            ? Array(history.suffix(settings.historyLimit)) : []
+                        let hist = settings.useHistory ? history.pairs : []
                         let req = settings.makeRequest(text: src, history: hist)
                         // キーは実際に使うエンジンのモデルで作る（未読み込みならキャッシュを使わず translate がエラーにする）
                         let usedEngine = self.engine
@@ -270,7 +275,8 @@ public final class Translator: ObservableObject {
                         var part = ""
                         var truncated = false
                         do {
-                            for try await d in self.translate(req, maxTokens: settings.maxTokens) {
+                            for try await d in self.translate(req, maxTokens: settings.maxTokens,
+                                                              historyTrimTarget: history.keep) {
                                 part += d
                                 continuation.yield(progress(doc.snapshot(partial: part)))
                             }

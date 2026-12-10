@@ -121,6 +121,34 @@ public struct SegmentAlignment: Sendable, Equatable, Hashable {
 コンテキストに収まるよう、history を古いものから削ります（`PromptBudget.fitHistory`）。history を全て削っても
 原文自体が収まらない場合は `LlamaEngineError.promptTooLong` です。
 
+`translateDocument` の history は Core の `HistoryWindow.document(limit: historyLimit)` です。1 件から追記のみで
+`historyLimit` 件まで伸ばし、超えたら直近 1 件に一度に縮めます（例: 3 なら 0, 1, 2, 3, 1, 2, 3, …件）。
+伸びている間は前の段落のプロンプトが次のプロンプトの先頭にそのまま残るので、エンジンの KV キャッシュ再利用が効きます
+（毎回いちばん古い 1 件を落とす引き窓だと、ヘッダの直後でプロンプトが食い違います）。history は `historyLimit` 件を
+超えません（増やすと生成が遅くなり、文書途中の編集の再翻訳も遅くなるため）。収まらないときも、まず 1 件まで一度に
+縮め（`fitHistory(trimTo:)`）、それでも収まらなければ history なしにします。従来の「直前 `historyLimit` 件」は
+`HistoryWindow.sliding(limit:)` です。
+
+### KV キャッシュの再利用（`LlamaEngine`）
+
+`LlamaEngine` は直前のリクエストの KV キャッシュを保持し、次のプロンプトと先頭のトークンが一致する部分を再利用して、
+残りだけを decode します。同じ段落の末尾だけを編集して再送した場合や、`translateDocument` の次の段落で効きます。
+方式は `PromptCacheReuse`（`LlamaEngine(..., promptCache:)`、既定 `.aligned`）:
+
+- `.aligned`（既定）: 一致する部分のうち、プロンプトとして `n_ubatch`（既定 128、`microBatch:`）単位の完全なブロックで
+  計算済みのものだけを再利用し、続きもブロック境界から decode します。プロンプトをどう分けて計算するかが全体 decode と
+  同じになるので、**出力は再利用しない場合とビット単位で同じ**です（同じ端末・同じ設定なら）。生成したトークン
+  （前の段落の訳文）は 1 トークンずつ計算したもので分け方が違うため再利用せず、プロンプトとして計算し直します。
+- `.prefix`: 一致する部分（生成トークンを含む）をすべて再利用します。decode 量は最小ですが、計算の分け方が変わるため
+  浮動小数点の丸めが変わり、greedy でも出力が食い違うことがあります（計測では 4 割近くの段落で変わり、訳の質が
+  崩れた例もあったため既定にしていません。`docs/benchmarks/engine.md`）。
+- `.off`: 毎回 KV を破棄してプロンプト全体を decode します（比較・テスト用。`setPromptCacheReuse(_:)` でも切り替え可）。
+
+一致しない部分は `llama_memory_seq_rm` で削ります（KV のシフトはしません）。削れない場合や、キャッシュの先頭が
+欠けている場合は全消去します。最後のプロンプトトークンは logits を得るため必ず decode し直します。decode に失敗したら
+KV を破棄し、キャンセル（decode の合間でしか起きない）ではそのまま使い続けます。`stats`（`EngineStats`）で、
+decode したプロンプトトークン数・再利用したトークン数などの累積値を読めます。
+
 ### モデルの読み込み・解放
 
 - `load` は、ファイルが無ければ現在のモデルを残したまま `TranslatorError.modelNotInstalled` を投げます。
@@ -165,3 +193,7 @@ apple/scripts/sync-shared.sh
 cd apple/PlamoTranslateKit
 swift test --filter PlamoTranslateCoreTests
 ```
+
+`LlamaEngine` は Linux でも、llama.cpp（b12176）のヘッダ（`module llama` の `module.modulemap` 付き）と共有ライブラリを
+渡せばビルドできます（`Translator` / `ModelStore` は Combine / CryptoKit が無いので Linux では除外されます）。
+実モデルを使う KV 再利用の結合テストと速度計測は開発用パッケージ `apple/Bench` にあります（`docs/benchmarks/engine.md`）。

@@ -10,17 +10,23 @@ final class HistoryWindowTests: XCTestCase {
 
     private func sources(_ w: HistoryWindow) -> [String] { w.pairs.map { String($0.source.prefix(while: { $0 != "x" })) } }
 
-    func testDefaults() {
-        let w = HistoryWindow(limit: 3)
-        XCTAssertEqual(w.limit, 3)
-        XCTAssertEqual(w.capacity, 9)
-        XCTAssertEqual(w.maxCharacters, HistoryWindow.defaultMaxCharacters)
+    func testDocumentWindowGrowsFromOneToLimit() {
+        var w = HistoryWindow.document(limit: 3)
+        XCTAssertEqual(w.keep, 1)
+        XCTAssertEqual(w.capacity, 3)
         XCTAssertTrue(w.isHysteretic)
-        XCTAssertEqual(w.pairs, [])
+        var counts: [Int] = []
+        for i in 0..<10 {
+            counts.append(w.pairs.count)   // 段落 i のリクエストに渡す件数
+            w.append(pair(i))
+        }
+        // 上限（limit）は超えない
+        XCTAssertEqual(counts, [0, 1, 2, 3, 1, 2, 3, 1, 2, 3])
+        XCTAssertEqual(sources(w), ["s9"])
     }
 
     func testGrowsAppendOnlyUpToCapacity() {
-        var w = HistoryWindow(limit: 3, capacity: 6, maxCharacters: nil)
+        var w = HistoryWindow(keep: 3, capacity: 6)
         var previous: [HistoryPair] = []
         for i in 0..<6 {
             w.append(pair(i))
@@ -31,8 +37,8 @@ final class HistoryWindowTests: XCTestCase {
         }
     }
 
-    func testTrimsBackToLimitInOneStep() {
-        var w = HistoryWindow(limit: 3, capacity: 6, maxCharacters: nil)
+    func testTrimsBackToKeepInOneStep() {
+        var w = HistoryWindow(keep: 3, capacity: 6)
         for i in 0..<7 { w.append(pair(i)) }
         XCTAssertEqual(sources(w), ["s4", "s5", "s6"])
         // 縮めた後はまた追記のみで伸びる
@@ -40,15 +46,14 @@ final class HistoryWindowTests: XCTestCase {
         XCTAssertEqual(sources(w), ["s4", "s5", "s6", "s7"])
     }
 
-    func testCycleLengthAndCountsOverManyParagraphs() {
-        var w = HistoryWindow(limit: 2, capacity: 5, maxCharacters: nil)
+    func testCycleOverManyParagraphs() {
+        var w = HistoryWindow(keep: 2, capacity: 5)
         var counts: [Int] = []
         for i in 0..<12 {
-            counts.append(w.pairs.count)   // 段落 i のリクエストに渡す件数
+            counts.append(w.pairs.count)
             w.append(pair(i))
         }
         XCTAssertEqual(counts, [0, 1, 2, 3, 4, 5, 2, 3, 4, 5, 2, 3])
-        XCTAssertTrue(counts.allSatisfy { $0 <= 5 })
     }
 
     func testSlidingMatchesSuffixOfAll() {
@@ -63,25 +68,37 @@ final class HistoryWindowTests: XCTestCase {
         XCTAssertEqual(w.pairs, Array(all.suffix(3)))
     }
 
-    func testCapacityBelowLimitIsClampedToLimit() {
-        let w = HistoryWindow(limit: 4, capacity: 2)
-        XCTAssertEqual(w.capacity, 4)
+    func testKeepIsClampedToCapacity() {
+        let w = HistoryWindow(keep: 5, capacity: 2)
+        XCTAssertEqual(w.keep, 2)
         XCTAssertFalse(w.isHysteretic)
+        let n = HistoryWindow(keep: -1, capacity: 3)
+        XCTAssertEqual(n.keep, 0)
     }
 
-    func testZeroOrNegativeLimitKeepsNothing() {
-        var w = HistoryWindow(limit: 0)
+    func testZeroOrNegativeCapacityKeepsNothing() {
+        var w = HistoryWindow.document(limit: 0)
         w.append(pair(0))
         XCTAssertEqual(w.pairs, [])
-        var n = HistoryWindow(limit: -2, capacity: 5)
+        var n = HistoryWindow(keep: 1, capacity: -2)
         n.append(pair(1))
         XCTAssertEqual(n.pairs, [])
-        XCTAssertEqual(n.limit, 0)
+        XCTAssertEqual(n.capacity, 0)
+    }
+
+    func testKeepZeroStartsOver() {
+        var w = HistoryWindow(keep: 0, capacity: 2)
+        var counts: [Int] = []
+        for i in 0..<7 {
+            counts.append(w.pairs.count)
+            w.append(pair(i))
+        }
+        XCTAssertEqual(counts, [0, 1, 2, 0, 1, 2, 0])
     }
 
     func testCharacterBudgetTrimsEarly() {
-        // 1 件 = 原文 50 + 訳文 2〜3 文字。上限 200 文字なら 4 件目で超える
-        var w = HistoryWindow(limit: 2, capacity: 10, maxCharacters: 200)
+        // 1 件 = 原文 50 + 訳文 2 文字。上限 200 文字なら 4 件目で超える
+        var w = HistoryWindow(keep: 2, capacity: 10, maxCharacters: 200)
         for i in 0..<3 { w.append(pair(i, length: 50)) }
         XCTAssertEqual(w.pairs.count, 3)
         w.append(pair(3, length: 50))
@@ -90,14 +107,14 @@ final class HistoryWindowTests: XCTestCase {
     }
 
     func testOversizedPairsDegradeToSliding() {
-        // limit 件だけで上限を超える場合は、毎回 limit 件に縮める（従来の引き窓と同じ）
-        var w = HistoryWindow(limit: 2, capacity: 10, maxCharacters: 50)
+        // keep 件だけで上限を超える場合は、毎回 keep 件に縮める（引き窓と同じ）
+        var w = HistoryWindow(keep: 2, capacity: 10, maxCharacters: 50)
         for i in 0..<5 { w.append(pair(i, length: 100)) }
         XCTAssertEqual(sources(w), ["s3", "s4"])
     }
 
     func testTrimAndRemoveAll() {
-        var w = HistoryWindow(limit: 3, capacity: 9, maxCharacters: nil)
+        var w = HistoryWindow(keep: 3, capacity: 9)
         for i in 0..<5 { w.append(pair(i)) }
         w.trim(to: 2)
         XCTAssertEqual(sources(w), ["s3", "s4"])
