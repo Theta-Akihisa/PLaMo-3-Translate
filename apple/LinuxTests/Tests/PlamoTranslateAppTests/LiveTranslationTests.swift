@@ -1,0 +1,1 @@
+../../../App/Tests/LiveTranslationTests.swift
