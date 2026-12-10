@@ -4,6 +4,10 @@
   compare.py summary RESULT.json             指標（E1〜E4・ガード）の中央値とパス間のばらつき
   compare.py compare BASE.json NEW.json      基準に対する比、目標・ガードの判定、G2（chrF・長さ比・空・途中切れ）
   compare.py g1 A.json B.json                同じプロンプト列（--replay）の出力の完全一致率
+  compare.py track1b BASE.json NEW.json REF.json [R1BASE.json]
+                                             トラック 1b の判定（BASE = base3、REF = 改訂前の最終値 final-c、
+                                             R1BASE = R1 の基準 base3-r1。省略時は BASE）:
+                                             目標 R1/E1/E3、改訂目標のガード、文書途中の編集（REF 比 ≤ 1.05）、各ガードと G2
 
 指標の定義は docs/benchmarks/README.md（トラック 1）。計測パス（warmup でないもの）の中央値を使う。
 chrF は sacrebleu の既定（文字 6-gram、beta 2、空白を除く）と同じ定義のコーパス単位の値。
@@ -25,6 +29,20 @@ TARGETS = {  # 基準値に対する比の上限（README）
     "E3_ttft_median_k4": 0.35,
     "E4_edit_ttft": 0.30,
 }
+
+TARGETS_1B = {  # トラック 1b（base3 に対する比の上限）
+    "R1_reedit_ttft": 0.40,
+    "E1_prompt_tokens_per_doc": 0.55,
+    "E3_ttft_median_k4": 0.55,
+}
+
+REVISED = {  # 改訂目標（トラック 1b ではガード）
+    "E1_prompt_tokens_per_doc": 0.75,
+    "E2_doc_seconds": 0.93,
+    "E3_ttft_median_k4": 0.65,
+}
+
+MID_EDIT_VS_REF = 1.05  # 1 回目の文書途中の編集の TTFT（改訂前の最終値 final-c に対する比の上限）
 
 
 def load(path):
@@ -69,7 +87,16 @@ def pass_metrics(p):
     if p.get("colds"):
         m["cold_ttft"] = statistics.median(r["ttft"] for r in p["colds"])
         m["cold_gen_tps"] = statistics.median(r["genTokensPerSecond"] for r in p["colds"])
+    if p.get("repeatedEdits"):
+        # 繰り返し編集: 各系列の [0] は原文、[1] は 1 回目の編集。R1 は 2 回目以降の編集の TTFT の中央値
+        later = [r for series in p["repeatedEdits"] for r in series[2:]]
+        m["R1_reedit_ttft"] = statistics.median(r["ttft"] for r in later)
+        m["R1_reedit_decoded"] = statistics.mean(r["promptTokensDecoded"] for r in later)
+        m["R1_reedit_reused"] = statistics.mean(r["reusedTokens"] for r in later)
+        m["R1_first_edit_ttft"] = statistics.median(series[1]["ttft"] for series in p["repeatedEdits"])
+        m["R1_original_ttft"] = statistics.median(series[0]["ttft"] for series in p["repeatedEdits"])
     if p.get("midEdit"):
+        m["mid_edit_first_ttft"] = p["midEdit"]["ttft"]
         m["mid_edit_ttft"] = statistics.median([p["midEdit"]["ttft"]] + [r["ttft"] for r in p.get("midEditRepeats") or []])
         m["mid_edit_seconds"] = p["midEdit"]["seconds"]
         m["mid_edit_decoded"] = p["midEdit"]["promptTokensDecoded"]
@@ -186,7 +213,7 @@ def cmd_summary(path):
                      ensure_ascii=False, indent=1))
 
 
-def cmd_compare(base_path, new_path):
+def compare(base_path, new_path):
     base, new = load(base_path), load(new_path)
     sb, sn = summary(base), summary(new)
     qb, qn = quality(base), quality(new)
@@ -240,8 +267,40 @@ def cmd_compare(base_path, new_path):
                                     "ok": qn["empty"] <= qb["empty"] and qn["truncated"] <= qb["truncated"]}
     guards["G2_length_ratio"] = {"min": min(ratios), "max": max(ratios), "outside": bad, "ok": not bad}
     info = {"identical_outputs": f"{same}/{total}", "chrf_new_vs_base": chrf(hn, hb)}
-    print(json.dumps({"base": base.get("label"), "new": new.get("label"), "targets": targets, "guards": guards,
-                      "metrics": rows, "info": info}, ensure_ascii=False, indent=1))
+    return {"base": base.get("label"), "new": new.get("label"), "targets": targets, "guards": guards,
+            "metrics": rows, "info": info}
+
+
+def cmd_compare(base_path, new_path):
+    print(json.dumps(compare(base_path, new_path), ensure_ascii=False, indent=1))
+
+
+def cmd_track1b(base_path, new_path, ref_path, r1_base_path=None):
+    c = compare(base_path, new_path)
+    rows = c["metrics"]
+    if r1_base_path:
+        # R1 は base3 に無い指標なので、同じ基準のエンジンで測り直した結果（base3-r1）に対する比にする
+        sb, sn = summary(load(r1_base_path)), summary(load(new_path))
+        for k in [k for k in sn if k.startswith("R1_")]:
+            if k in sb and sb[k]["median"]:
+                rows[k] = {"base": sb[k]["median"], "new": sn[k]["median"], "ratio": sn[k]["median"] / sb[k]["median"],
+                           "spread_base": sb[k]["spread"], "spread_new": sn[k]["spread"], "base_file": r1_base_path}
+    c["targets"] = {k: {"ratio": rows[k]["ratio"], "target": t, "met": rows[k]["ratio"] <= t}
+                    for k, t in TARGETS_1B.items() if k in rows}
+    for k, t in REVISED.items():
+        if k in rows:
+            c["guards"]["revised_" + k] = {"ratio": rows[k]["ratio"], "max": t, "ok": rows[k]["ratio"] <= t}
+    # 文書途中の編集: base3 比のガード（≤ 1/0.97）は compare() のもの。トラック 1b ではさらに改訂前の最終値（REF）比 ≤ 1.05
+    sr, sn = summary(load(ref_path)), summary(load(new_path))
+    for k in ("mid_edit_ttft", "mid_edit_first_ttft"):
+        if k in sr and k in sn:
+            ratio = sn[k]["median"] / sr[k]["median"]
+            c["guards"][k + "_vs_ref"] = {"ref": sr[k]["median"], "new": sn[k]["median"], "ratio": ratio,
+                                          "max": MID_EDIT_VS_REF, "ok": ratio <= MID_EDIT_VS_REF}
+    c["ref"] = load(ref_path).get("label")
+    c["all_targets_met"] = all(v["met"] for v in c["targets"].values())
+    c["all_guards_ok"] = all(v["ok"] for v in c["guards"].values())
+    print(json.dumps(c, ensure_ascii=False, indent=1))
 
 
 def cmd_g1(a_path, b_path):
@@ -261,4 +320,4 @@ def cmd_g1(a_path, b_path):
 
 if __name__ == "__main__":
     cmd, *args = sys.argv[1:]
-    {"summary": cmd_summary, "compare": cmd_compare, "g1": cmd_g1}[cmd](*args)
+    {"summary": cmd_summary, "compare": cmd_compare, "g1": cmd_g1, "track1b": cmd_track1b}[cmd](*args)

@@ -29,10 +29,14 @@ struct Options {
     var only: Set<String> = []
     var extras = true
     var replay = ""
-    /// LlamaEngine の KV キャッシュ再利用: off / prefix（on）/ aligned
+    /// LlamaEngine の KV キャッシュ再利用: off / prefix（on）/ aligned / segments / segments-noreuse
     var reuse = "off"
     /// n_ubatch（nil ならエンジンの既定）
     var microBatch: Int?
+    /// `segments` で最後の区間を分ける大きさ（nil ならエンジンの既定）
+    var segmentBlock: Int?
+    /// `segments` のブロックの区切り方（nil ならエンジンの既定）: structure / tail / alternate
+    var segmentLayout: String?
     /// history の方式: "sliding"（基準: 直前 limit 件）/ "document"（Translator の既定 `HistoryWindow.document`）/
     /// "window"（`HistoryWindow(keep:capacity:maxCharacters:)` を --keep / --capacity / --max-chars で指定）
     var history = "sliding"
@@ -43,6 +47,8 @@ struct Options {
     var editRepeats = 5
     var midEditRepeats = 3
     var editShortMaxTokens = 8
+    /// 繰り返し編集（R1）の系列数（各系列: 原文を全文生成 → 最後の文の書き換えを順に送る）
+    var reeditSeries = 3
 
     static func parse(_ args: [String]) -> Options {
         var o = Options()
@@ -69,6 +75,9 @@ struct Options {
             case "--replay": o.replay = value()
             case "--reuse": let v = value(); o.reuse = v == "on" ? "prefix" : v
             case "--ubatch": o.microBatch = Int(value())!
+            case "--segment-block": o.segmentBlock = Int(value())!
+            case "--segment-layout": o.segmentLayout = value()
+            case "--reedit-series": o.reeditSeries = Int(value())!
             case "--cold-repeats": o.coldRepeats = Int(value())!
             case "--history": o.history = value()
             case "--capacity": o.capacity = Int(value())!
@@ -99,10 +108,13 @@ struct Corpus: Codable {
     struct MidEdit: Codable { var document: String; var find: String; var replace: String }
     struct Single: Codable { var sourceLang: String?; var targetLang: String; var text: String }
     struct Edit: Codable { var sourceLang: String?; var targetLang: String; var original: String; var edited: String }
+    /// 同じ段落（`edit.original`）の最後の文 `find` を `rewrites` の順に書き換えて再送する（ライブ翻訳の打鍵中の使い方）
+    struct RepeatedEdit: Codable { var find: String; var rewrites: [String] }
     var documents: [CorpusDocument]
     var midEdit: MidEdit
     var cold: Single
     var edit: Edit
+    var repeatedEdit: RepeatedEdit?
 }
 
 // MARK: - Results
@@ -149,6 +161,11 @@ struct PassResult: Codable {
     /// 1 回目は全文を生成し、2 回目以降は TTFT を測るために生成を `editShortMaxTokens` で打ち切る）
     var editOriginals: [RequestResult]
     var editEditeds: [RequestResult]
+    /// 繰り返し編集（R1）の系列。各系列の先頭は原文（全文生成）、続いて書き換えた版（生成 `editShortMaxTokens`）。
+    /// 系列の間には無関係なプロンプト（初回の段落）を挟む
+    var repeatedEdits: [[RequestResult]]?
+    /// `segments` で区間ごとのトークン化が全体と一致せず、1 ブロックに戻したリクエスト数（0 であるべき）
+    var layoutFallbacks: Int?
     var engineLoadSeconds: Double
 }
 
@@ -331,13 +348,20 @@ func translateDocument(_ text: String, id: String, settings: TranslationSettings
 func makeEngine(_ options: Options) throws -> LlamaEngine {
     #if BENCH_BASELINE_ENGINE
     // 基準値の計測用（KV 再利用の API が無い版の LlamaEngine でビルドする: -Xswiftc -DBENCH_BASELINE_ENGINE）
-    precondition(options.reuse == "off" && options.microBatch == nil, "baseline engine has no KV reuse; pass --reuse off")
+    precondition(options.reuse == "off" && options.microBatch == nil && options.segmentBlock == nil
+                 && options.segmentLayout == nil,
+                 "baseline engine has no KV reuse; pass --reuse off")
     return try LlamaEngine(modelURL: URL(fileURLWithPath: options.model), contextLength: options.contextLength,
                            threads: options.threads)
     #else
     guard let mode = PromptCacheReuse(rawValue: options.reuse) else { fatalError("unknown --reuse \(options.reuse)") }
+    let layout = options.segmentLayout.map { v -> SegmentLayout in
+        guard let l = SegmentLayout(rawValue: v) else { fatalError("unknown --segment-layout \(v)") }
+        return l
+    } ?? LlamaEngine.defaultSegmentLayout
     return try LlamaEngine(modelURL: URL(fileURLWithPath: options.model), contextLength: options.contextLength,
-                           threads: options.threads, promptCache: mode, microBatch: options.microBatch ?? LlamaEngine.defaultMicroBatch)
+                           threads: options.threads, promptCache: mode, microBatch: options.microBatch ?? LlamaEngine.defaultMicroBatch,
+                           segmentBlock: options.segmentBlock ?? LlamaEngine.defaultSegmentBlock, segmentLayout: layout)
     #endif
 }
 
@@ -404,7 +428,30 @@ func runPass(_ pass: Int, warmup: Bool, corpus: Corpus, texts: [String: String],
                 TranslationRequest(text: e.edited, targetLang: e.targetLang, sourceLang: e.sourceLang),
                 kind: "editEdited", index: i, maxTokens: n))
         }
+        if let re = corpus.repeatedEdit, options.reeditSeries > 0 {
+            // 繰り返し編集（R1）: 原文を全文生成 → 最後の文を順に書き換えて再送（2 回目以降の編集の TTFT が R1）
+            precondition(e.original.contains(re.find), "repeatedEdit.find not found")
+            let texts = [e.original] + re.rewrites.map { e.original.replacingOccurrences(of: re.find, with: $0) }
+            let c = corpus.cold
+            var series: [[RequestResult]] = []
+            for k in 0..<options.reeditSeries {
+                // 無関係なプロンプトを挟み、系列ごとに同じ状態から始める
+                _ = try await runner.run(TranslationRequest(text: c.text, targetLang: c.targetLang, sourceLang: c.sourceLang),
+                                         kind: "reeditSpacer", index: k, maxTokens: options.editShortMaxTokens)
+                var rs: [RequestResult] = []
+                for (i, t) in texts.enumerated() {
+                    rs.append(try await runner.run(TranslationRequest(text: t, targetLang: e.targetLang, sourceLang: e.sourceLang),
+                                                   kind: i == 0 ? "reeditOriginal" : "reedit", index: i,
+                                                   maxTokens: i == 0 ? nil : options.editShortMaxTokens))
+                }
+                series.append(rs)
+            }
+            result.repeatedEdits = series
+        }
     }
+    #if !BENCH_BASELINE_ENGINE
+    result.layoutFallbacks = await engine.stats.layoutFallbacks
+    #endif
     await shutdownAndRelease(engine)
     if options.extras {
         let c = corpus.cold
@@ -428,15 +475,22 @@ func replay(_ path: String, options: Options) async throws -> PassResult {
     for (i, p) in source.prompts.enumerated() {
         rs.append(try await runner.run(prompt: p, kind: "replay", index: i, historyPairs: -1))
     }
+    #if BENCH_BASELINE_ENGINE
+    let fallbacks: Int? = nil
+    #else
+    let fallbacks: Int? = await engine.stats.layoutFallbacks
+    #endif
     await shutdownAndRelease(engine)
     let total = rs.reduce(0.0) { $0 + $1.seconds }
-    return PassResult(pass: 0, warmup: false, colds: [], documents: [DocumentResult(
+    var result = PassResult(pass: 0, warmup: false, colds: [], documents: [DocumentResult(
         id: "replay", seconds: total,
         promptTokens: rs.reduce(0) { $0 + $1.promptTokens },
         promptTokensDecoded: rs.reduce(0) { $0 + $1.promptTokensDecoded },
         reusedTokens: rs.reduce(0) { $0 + $1.reusedTokens },
         generatedTokens: rs.reduce(0) { $0 + $1.generatedTokens },
         paragraphs: rs)], editOriginals: [], editEditeds: [], engineLoadSeconds: 0)
+    result.layoutFallbacks = fallbacks
+    return result
 }
 
 @main
@@ -457,6 +511,9 @@ struct Bench {
             "keep": options.keep.map(String.init) ?? "historyLimit",
             "maxCharacters": options.maxCharacters.map(String.init) ?? "none",
             "coldRepeats": "\(options.coldRepeats)", "editRepeats": "\(options.editRepeats)",
+            "segmentBlock": options.segmentBlock.map(String.init) ?? "default",
+            "segmentLayout": options.segmentLayout ?? "default",
+            "reeditSeries": "\(options.reeditSeries)",
         ]
         var passes: [PassResult] = []
         var prompts: [String] = []

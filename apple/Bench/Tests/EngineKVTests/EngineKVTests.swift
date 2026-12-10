@@ -2,6 +2,7 @@
 // 環境変数 PLAMO_MODEL に GGUF のパスを指定したときだけ実行し、無ければスキップする。
 //
 // `aligned` は全体 decode と同じ出力になることを確かめる（ブロックを小さくして短いプロンプトでも再利用させる）。
+// `segments`（既定）は、同じ区切りで再利用せずに decode した `segmentsNoReuse` と同じ出力になることを確かめる。
 // `prefix` は decode 量だけを確かめる（バッチの分け方が変わるので出力の完全一致は保証しない）。
 #if canImport(llama)
 import Foundation
@@ -13,6 +14,9 @@ final class EngineKVTests: XCTestCase {
     private static var shared: LlamaEngine?
     /// テスト用の n_ubatch（`aligned` のブロック）。短いプロンプトでも複数ブロックになるよう小さくする
     private static let block = 32
+    /// テスト用の `segmentBlock`（最後の区間を分ける大きさ）。短いプロンプトでも複数ブロックになるよう小さくする
+    private static let segmentBlock = 16
+    // 共有エンジンの `segments` は区間ごとに区切る `.structure`（既定の `.tail` は 11・12・18・19 で確かめる）
 
     private func engine(_ mode: PromptCacheReuse) async throws -> LlamaEngine {
         guard let path = ProcessInfo.processInfo.environment["PLAMO_MODEL"], !path.isEmpty else {
@@ -23,7 +27,7 @@ final class EngineKVTests: XCTestCase {
             e = s
         } else {
             e = try LlamaEngine(modelURL: URL(fileURLWithPath: path), contextLength: 2048, threads: 3,
-                                microBatch: Self.block)
+                                microBatch: Self.block, segmentBlock: Self.segmentBlock, segmentLayout: .structure)
             Self.shared = e
         }
         await e.setPromptCacheReuse(mode)   // 前のテストの KV を持ち越さない
@@ -217,7 +221,7 @@ final class EngineKVTests: XCTestCase {
 
     // MARK: - n_ubatch 512（既定）と長いプロンプト
 
-    /// 既定の n_ubatch（512）のエンジン。長いプロンプト用にコンテキストを広げる。テストごとに作って閉じる
+    /// 既定の設定（`.segments`・`.tail`、n_ubatch 512、segmentBlock 128）のエンジン。長いプロンプト用にコンテキストを広げる。テストごとに作って閉じる
     private func engine512() async throws -> LlamaEngine {
         guard let path = ProcessInfo.processInfo.environment["PLAMO_MODEL"], !path.isEmpty else {
             throw XCTSkip("PLAMO_MODEL is not set")
@@ -269,17 +273,17 @@ final class EngineKVTests: XCTestCase {
         return Case(name: name, prompt: prompt, run: r, seconds: Self.ms(ContinuousClock.now - start) / 1000)
     }
 
-    // 11. n_ubatch 512（既定）・600〜1500 トークンのプロンプトで、`.aligned` が実際に再利用し、
-    //     同じプロンプト列を `.off` で送った出力とバイト単位で一致する（G1 の長いプロンプト版）
-    func testAligned512LongPromptsMatchFullDecode() async throws {
+    // 11. 既定（`.segments`・`.tail`、n_ubatch 512、最後の区間を 128 トークンごと）・600〜1500 トークンのプロンプトで、実際に再利用し、
+    //     同じプロンプト列を `.segmentsNoReuse`（同じ区切りで毎回全体を decode）で送った出力とバイト単位で一致する（G1 の長いプロンプト版）
+    func testSegments512LongPromptsMatchNoReuse() async throws {
         let e = try await engine512()
         let ps = Self.longParagraphs
         let maxTokens = 80
         var cases: [Case] = []
 
-        await e.setPromptCacheReuse(.aligned)
+        await e.setPromptCacheReuse(.segments)
         // A / B: 長い文脈（6 段落、512 トークン超）＋ history を 1〜2 件で回す文書翻訳（`HistoryWindow.document(limit: 2)`）。
-        // 文脈が 1 ブロックを超えるので、history を縮めた段落でも先頭のブロックを再利用する
+        // 文脈が 1 区間なので、history を縮めた段落でも文脈の区間を再利用する
         for (label, contextRange, inputs) in [("A", 3..<9, Array(0..<9)), ("B", 0..<6, Array((0..<9).reversed()))] {
             let context = ps[contextRange].joined(separator: " ")
             var window = HistoryWindow.document(limit: 2)
@@ -291,23 +295,28 @@ final class EngineKVTests: XCTestCase {
                 window.append(HistoryPair(source: ps[i], translation: PFML3.cleanOutput(c.run.text)))
             }
         }
-        // C: 7 段落の長い入力の最後の文だけを入れ替えて再送する
+        // C: 7 段落の長い入力の最後の文だけを入れ替えて再送する（最後の区間の変わらない先頭を 128 トークン単位で再利用）
         let body = ps[0..<7].joined(separator: " ")
         for (k, ending) in Self.editedEndings.enumerated() {
             let p = try prompt(body + " " + ending)
             cases.append(try await timed(e, "C\(k)", p, maxTokens: maxTokens))
         }
+        var ends: [String: [Int]] = [:]
+        for c in cases { ends[c.name] = try await e.blockEnds(of: c.prompt) }
 
-        await e.setPromptCacheReuse(.off)
+        await e.setPromptCacheReuse(.segmentsNoReuse)
         var identical = 0
         var secondsOff = 0.0
+        var decodedOff = 0
         for c in cases {
             let ref = try await timed(e, c.name, c.prompt, maxTokens: maxTokens)
             secondsOff += ref.seconds
+            decodedOff += ref.run.stats.promptTokensDecoded
             XCTAssertEqual(c.run.text, ref.run.text, "\(c.name): reuse changed the output")
             XCTAssertEqual(ref.run.stats.reusedTokens, 0)
             if c.run.text == ref.run.text { identical += 1 }
         }
+        let fallbacks = await e.stats.layoutFallbacks
         await e.shutdown()
 
         let sizes = cases.map(\.run.stats.promptTokens).sorted()
@@ -315,75 +324,365 @@ final class EngineKVTests: XCTestCase {
         let reusedCases = cases.filter { $0.run.stats.reusedTokens > 0 }.count
         let decoded = cases.reduce(0) { $0 + $1.run.stats.promptTokensDecoded }
         let secondsOn = cases.reduce(0) { $0 + $1.seconds }
-        print("G1-512: identical \(identical)/\(cases.count), prompt tokens min \(sizes.first!) "
+        print("G1-512-segments: identical \(identical)/\(cases.count), prompt tokens min \(sizes.first!) "
               + "median \(sizes[sizes.count / 2]) max \(sizes.last!), reused \(reused) tokens in \(reusedCases) cases, "
-              + "decoded aligned \(decoded) / off \(sizes.reduce(0, +)), "
-              + String(format: "time aligned %.1f s / off %.1f s", secondsOn, secondsOff))
+              + "decoded segments \(decoded) / no reuse \(decodedOff), "
+              + String(format: "time segments %.1f s / no reuse %.1f s", secondsOn, secondsOff))
         for c in cases {
             print("  \(c.name): prompt \(c.run.stats.promptTokens) reused \(c.run.stats.reusedTokens) "
-                  + "generated \(c.run.stats.generatedTokens)")
+                  + "generated \(c.run.stats.generatedTokens) blocks \(ends[c.name] ?? [])")
         }
+        XCTAssertEqual(fallbacks, 0)
         XCTAssertGreaterThanOrEqual(cases.count, 20)
         XCTAssertEqual(identical, cases.count)
         XCTAssertGreaterThanOrEqual(sizes.first!, 600)
         XCTAssertLessThanOrEqual(sizes.last!, 1500)
-        // 各系列（A・B・C）の最初の 1 件以外はすべてブロックを再利用している
+        // 各系列（A・B・C）の最初の 1 件以外はすべて再利用している
         XCTAssertEqual(reusedCases, cases.count - 3)
         for c in cases {
-            XCTAssertEqual(c.run.stats.reusedTokens % LlamaEngine.defaultMicroBatch, 0)
+            let blocks = ends[c.name] ?? []
+            // 再利用はブロックの終わりでだけ、最後のブロックは毎回 decode する
+            XCTAssertTrue(c.run.stats.reusedTokens == 0 || blocks.dropLast().contains(c.run.stats.reusedTokens), c.name)
             XCTAssertEqual(c.run.stats.reusedTokens + c.run.stats.promptTokensDecoded, c.run.stats.promptTokens)
+        }
+        // C（末尾の文の編集）は、最後の区間の 128 トークン単位の先頭を再利用する
+        for c in cases where c.name.hasPrefix("C") && c.name != "C0" {
+            XCTAssertGreaterThanOrEqual(c.run.stats.reusedTokens, c.run.stats.promptTokens - 128 - 40, c.name)
         }
     }
 
     // 12. 長いプロンプトの decode 中にキャンセルすると、decode の完了を待たずにエンジンが空き、
-    //     KV は捨てられて、次のリクエストは新しいエンジンと同じ出力になる
+    //     KV は最後に decode を終えたブロックまで残る。同じプロンプトの再送はそのブロックを再利用し、
+    //     出力は新しいエンジン（同じ区切りで全体を decode）と一致する
     func testCancelDuringLongPromptDecode() async throws {
         let e = try await engine512()
         let ps = Self.longParagraphs
-        // 約 1800 トークン（n_batch 2048 の 1 回の llama_decode に収まる = abort コールバックが無いと途中で止められない）
+        // 約 1800 トークン（n_batch 2048 の 1 回の llama_decode に収まる長さ）。history も文脈も無いので 1 区間で、
+        // `segments` では 128 トークンごとのブロックに分かれる
         let long = try prompt((ps + ps).joined(separator: " "))
         let n = try await e.tokenCount(of: long)
         XCTAssertGreaterThan(n, 1500)
         XCTAssertLessThan(n, 2048)
+        let blocks = try await e.blockEnds(of: long)
+        XCTAssertEqual(blocks.count, (n - 1) / LlamaEngine.defaultSegmentBlock + 1)
 
         // プロンプト全体の decode にかかる時間（maxTokens 1: decode と 1 トークンのサンプリングだけ）
-        await e.setPromptCacheReuse(.off)
+        await e.setPromptCacheReuse(.segmentsNoReuse)
         var start = ContinuousClock.now
         _ = try await complete(e, long, maxTokens: 1)
         let full = Self.ms(ContinuousClock.now - start)
 
-        await e.setPromptCacheReuse(.aligned)
+        await e.setPromptCacheReuse(.segments)
         _ = try await complete(e, try prompt(ps[0]), maxTokens: 4)   // KV に何か入った状態から始める
         let before = await e.stats
         let consumer = Task {
             for try await _ in e.completeEvents(prompt: long, maxTokens: 64, stop: PFML3.stopStrings) {}
         }
-        try await Task.sleep(for: .milliseconds(300))
+        try await Task.sleep(for: .milliseconds(Int(full / 3)))
         start = ContinuousClock.now
         consumer.cancel()
         _ = await e.stats   // actor が空く（run が抜ける）まで待つ
         let latency = Self.ms(ContinuousClock.now - start)
         let after = await e.stats
-        print(String(format: "cancel: %d prompt tokens, full decode %.0f ms, engine free %.0f ms after cancel",
-                     n, full, latency))
+        let decodedBeforeCancel = after.promptTokensDecoded - before.promptTokensDecoded
+        print(String(format: "cancel: %d prompt tokens, full decode %.0f ms, engine free %.0f ms after cancel, "
+                     + "%d tokens decoded before cancel", n, full, latency, decodedBeforeCancel))
         XCTAssertEqual(after.requests, before.requests + 1)
-        XCTAssertEqual(after.promptTokensDecoded, before.promptTokensDecoded, "the aborted decode must not count")
+        XCTAssertLessThan(decodedBeforeCancel, n, "the aborted decode must not complete")
         XCTAssertEqual(after.generatedTokens, before.generatedTokens)
         XCTAssertLessThan(latency, max(full / 4, 100))
 
-        // 次のリクエスト: 中断した decode の KV は捨てられている（再利用 0）、出力は新しいエンジンと同じ
+        // 同じプロンプトの再送: 中断前に decode を終えたブロック（の一部）を再利用する
+        let resend = try await complete(e, long, maxTokens: 24)
+        XCTAssertGreaterThan(resend.stats.reusedTokens, 0)
+        XCTAssertTrue(blocks.contains(resend.stats.reusedTokens))
+        XCTAssertLessThanOrEqual(resend.stats.reusedTokens, decodedBeforeCancel)
+        // 次のリクエスト（先頭のブロックから違う）は再利用しない
         let next = try prompt(ps[2] + " " + ps[3])
         let b = try await complete(e, next)
         XCTAssertEqual(b.stats.reusedTokens, 0)
-        let b2 = try await complete(e, long, maxTokens: 24)
         await e.shutdown()
         let f = try await engine512()
-        let ref = try await complete(f, next)
+        await f.setPromptCacheReuse(.segmentsNoReuse)
         let ref2 = try await complete(f, long, maxTokens: 24)
+        let ref = try await complete(f, next)
         await f.shutdown()
         XCTAssertFalse(b.text.isEmpty)
+        XCTAssertEqual(resend.text, ref2.text)
         XCTAssertEqual(b.text, ref.text)
-        XCTAssertEqual(b2.text, ref2.text)
+    }
+
+    // MARK: - segments（構造に沿ったブロック）
+
+    /// ベンチのコーパス（apple/Bench/corpus）。文書の原文と参照訳を段落に分けたもの
+    private struct CorpusDoc {
+        var id: String
+        var sourceLang: String?
+        var targetLang: String
+        var context: String?
+        var glossary: [GlossaryEntry]
+        var paragraphs: [String]
+        var references: [String]
+    }
+
+    private static func corpusDocs() throws -> [CorpusDoc] {
+        let dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("corpus")
+        struct D: Decodable {
+            var id: String; var source: String; var reference: String?
+            var sourceLang: String?; var targetLang: String; var context: String?; var glossary: [GlossaryEntry]?
+        }
+        struct C: Decodable { var documents: [D] }
+        let c = try JSONDecoder().decode(C.self, from: Data(contentsOf: dir.appendingPathComponent("corpus.json")))
+        func paragraphs(_ file: String) throws -> [String] {
+            let text = try String(contentsOf: dir.appendingPathComponent(file), encoding: .utf8)
+            var out: [String] = [], cur: [String] = []
+            for line in text.components(separatedBy: "\n") {
+                if line.trimmingCharacters(in: CharacterSet(charactersIn: " \t\u{3000}\r")).isEmpty {
+                    if !cur.isEmpty { out.append(cur.joined(separator: "\n")); cur = [] }
+                } else {
+                    cur.append(line)
+                }
+            }
+            if !cur.isEmpty { out.append(cur.joined(separator: "\n")) }
+            return out
+        }
+        return try c.documents.map { d in
+            CorpusDoc(id: d.id, sourceLang: d.sourceLang, targetLang: d.targetLang, context: d.context,
+                      glossary: d.glossary ?? [], paragraphs: try paragraphs(d.source),
+                      references: try d.reference.map(paragraphs) ?? [])
+        }
+    }
+
+    /// 文書翻訳と同じ形（`HistoryWindow.document(limit: 3)`、history の訳文は参照訳）のプロンプト列
+    private static func corpusPrompts(_ d: CorpusDoc) throws -> [String] {
+        var window = HistoryWindow.document(limit: 3)
+        var out: [String] = []
+        for (i, p) in d.paragraphs.enumerated() {
+            out.append(try PFML3.buildPrompt(TranslationRequest(
+                text: p, targetLang: d.targetLang, sourceLang: d.sourceLang, context: d.context,
+                glossary: d.glossary, history: window.pairs)))
+            window.append(HistoryPair(source: p, translation: i < d.references.count ? d.references[i] : p))
+        }
+        return out
+    }
+
+    // 13. 区間ごとにトークン化して連結した列が、プロンプト全体のトークン化と一致する（コーパスの全プロンプト）。
+    //     一致しないと 1 ブロックに戻る（layoutFallbacks）ので、その数が 0 であることと区切りの数を確かめる
+    func testSegmentTokenizationMatchesWholePrompt() async throws {
+        let e = try await engine(.segments)
+        var checked = 0
+        for d in try Self.corpusDocs() {
+            XCTAssertEqual(d.paragraphs.count, d.references.count, d.id)
+            for p in try Self.corpusPrompts(d) {
+                let ends = try await e.blockEnds(of: p)
+                let n = try await e.tokenCount(of: p)
+                let segments = PFML3.segments(ofPrompt: p)
+                XCTAssertEqual(ends.last, n)
+                XCTAssertGreaterThanOrEqual(ends.count, segments.count)
+                // 最後以外の区間の終わりは、その区間までの文字列のトークン数（BOS を含む）と同じ
+                var acc = ""
+                for s in segments.dropLast() {
+                    acc += s
+                    let k = try await e.tokenCount(of: acc)
+                    XCTAssertTrue(ends.contains(k), "\(d.id): segment end \(k) not in \(ends)")
+                }
+                checked += 1
+            }
+        }
+        let fallbacks = await e.stats.layoutFallbacks
+        XCTAssertEqual(fallbacks, 0)
+        XCTAssertGreaterThanOrEqual(checked, 60)
+    }
+
+    // 14. 文脈・用語集つきの文書（history を 1〜3 件で回す）で、`.segments` は history を伸ばした段落で前の区間を再利用し、
+    //     出力は `.segmentsNoReuse` と完全に一致する
+    func testSegmentsContextGlossaryDocumentMatchesNoReuse() async throws {
+        let e = try await engine(.segments)
+        let ctx = "A notice from the city museum to its members."
+        let glossary = [GlossaryEntry(source: "museum", target: "博物館"), GlossaryEntry(source: "café", target: "カフェ")]
+        func runSequence(_ mode: PromptCacheReuse) async throws -> ([String], [EngineStats]) {
+            await e.setPromptCacheReuse(mode)
+            var window = HistoryWindow.document(limit: 3)
+            var outs: [String] = []
+            var stats: [EngineStats] = []
+            for t in [p1, p2, p3, p1 + " " + p3, p2 + " " + p1, p3 + " " + p2] {
+                let r = try await complete(e, try PFML3.buildPrompt(TranslationRequest(
+                    text: t, targetLang: "ja", sourceLang: "en", context: ctx, glossary: glossary,
+                    history: window.pairs)), maxTokens: 120)
+                let o = PFML3.cleanOutput(r.text)
+                outs.append(o)
+                stats.append(r.stats)
+                window.append(HistoryPair(source: t, translation: o))
+            }
+            return (outs, stats)
+        }
+        let (seg, segStats) = try await runSequence(.segments)
+        let (ref, refStats) = try await runSequence(.segmentsNoReuse)
+        XCTAssertEqual(seg, ref)
+        let decoded = segStats.reduce(0) { $0 + $1.promptTokensDecoded }
+        let decodedRef = refStats.reduce(0) { $0 + $1.promptTokensDecoded }
+        XCTAssertLessThan(decoded, decodedRef)
+        // 2 件目以降は少なくとも文脈の区間を再利用する
+        for s in segStats.dropFirst() { XCTAssertGreaterThan(s.reusedTokens, 0) }
+        XCTAssertEqual(refStats.reduce(0) { $0 + $1.reusedTokens }, 0)
+    }
+
+    // 15. 同じ段落の最後の文を何度も書き換えて再送すると、最後の区間の変わらない先頭のブロックを再利用し、
+    //     出力は `.segmentsNoReuse` と一致する
+    func testSegmentsRepeatedEditMatchesNoReuse() async throws {
+        let e = try await engine(.segments)
+        let body = p1 + " " + p2 + " "
+        let endings = [p3, "The café closes at five on Friday.", "The café closes at five on Friday and Saturday.",
+                       "On Friday the café closes at five.", "On Friday, the café on the ground floor closes at five."]
+        var runs: [Run] = []
+        for t in endings { runs.append(try await complete(e, try prompt(body + t))) }
+        await e.setPromptCacheReuse(.segmentsNoReuse)
+        for (i, t) in endings.enumerated() {
+            let ref = try await complete(e, try prompt(body + t))
+            XCTAssertEqual(runs[i].text, ref.text, "edit \(i)")
+        }
+        await e.setPromptCacheReuse(.segments)
+        XCTAssertEqual(runs[0].stats.reusedTokens, 0)
+        for r in runs.dropFirst() {
+            XCTAssertGreaterThan(r.stats.reusedTokens, 0)
+            XCTAssertLessThan(r.stats.promptTokensDecoded, r.stats.promptTokens)
+        }
+    }
+
+    // 16. 同じプロンプトの再送は、最後のブロックだけを decode し直して同じ出力
+    func testSegmentsIdenticalResendDecodesOnlyLastBlock() async throws {
+        let e = try await engine(.segments)
+        let p = try prompt(p3, history: [HistoryPair(source: p1, translation: "博物館は金曜日に早く閉まります。"),
+                                         HistoryPair(source: p2, translation: "その日の午後のチケットは来週使えます。")])
+        let ends = try await e.blockEnds(of: p)
+        XCTAssertGreaterThanOrEqual(ends.count, 3)
+        let a = try await complete(e, p)
+        let b = try await complete(e, p)
+        XCTAssertEqual(a.stats.reusedTokens, 0)
+        XCTAssertEqual(b.stats.reusedTokens, ends[ends.count - 2])
+        XCTAssertEqual(b.stats.promptTokensDecoded, ends[ends.count - 1] - ends[ends.count - 2])
+        XCTAssertEqual(a.text, b.text)
+    }
+
+    // 17. 生成の途中でキャンセル・打ち切りした後も、次のリクエストはプロンプトのブロックを再利用して `.segmentsNoReuse` と同じ出力
+    func testSegmentsAfterCancelledAndTruncatedGeneration() async throws {
+        let e = try await engine(.segments)
+        let p = try prompt(p1 + " " + p2 + " " + p3)
+        for try await ev in e.completeEvents(prompt: p, maxTokens: 200, stop: PFML3.stopStrings) {
+            if case .text = ev { break }   // 最初の差分で中断
+        }
+        let b = try await complete(e, p)
+        let t = try await complete(e, p, maxTokens: 3)
+        XCTAssertEqual(t.reason, .length)
+        let c = try await complete(e, p)
+        await e.setPromptCacheReuse(.segmentsNoReuse)
+        let ref = try await complete(e, p)
+        XCTAssertGreaterThan(b.stats.reusedTokens, 0)
+        XCTAssertGreaterThan(c.stats.reusedTokens, 0)
+        XCTAssertEqual(b.text, ref.text)
+        XCTAssertEqual(c.text, ref.text)
+    }
+
+    // MARK: - SegmentLayout（区切りを減らす方式）
+
+    /// 区切り方を指定したエンジン（n_ubatch 32、最後の区間は 16 トークンごと）。テストごとに作って閉じる
+    private func engine(layout: SegmentLayout) async throws -> LlamaEngine {
+        guard let path = ProcessInfo.processInfo.environment["PLAMO_MODEL"], !path.isEmpty else {
+            throw XCTSkip("PLAMO_MODEL is not set")
+        }
+        return try LlamaEngine(modelURL: URL(fileURLWithPath: path), contextLength: 2048, threads: 3,
+                               promptCache: .segments, microBatch: Self.block, segmentBlock: Self.segmentBlock,
+                               segmentLayout: layout)
+    }
+
+    // 18. 区切りの位置: `structure` は区間ごと、`tail` は文脈と最後の区間の中だけ、`alternate` はさらに history の 2 件目の後ろ。
+    //     最後の区間は 2 × segmentBlock 以上のときだけ分ける
+    func testSegmentLayoutBlockEnds() async throws {
+        let pairs = [HistoryPair(source: p1, translation: "博物館は金曜日に早く閉まります。"),
+                     HistoryPair(source: p2, translation: "その日の午後のチケットは来週使えます。"),
+                     HistoryPair(source: p3, translation: "一階のカフェはいつもどおり六時まで開いています。")]
+        let short = "The café is open."
+        let long = p1 + " " + p2 + " " + p3
+        for layout in SegmentLayout.allCases {
+            let e = try await engine(layout: layout)
+            for context in [nil, "A notice from the city museum."] as [String?] {
+                for h in 0...3 {
+                    for text in [short, long] {
+                        let p = try PFML3.buildPrompt(TranslationRequest(text: text, targetLang: "ja", sourceLang: "en",
+                                                                         context: context, history: Array(pairs.prefix(h))))
+                        let ends = try await e.blockEnds(of: p)
+                        let segments = PFML3.segments(ofPrompt: p)
+                        var segEnds: [Int] = []
+                        var acc = ""
+                        for s in segments { acc += s; segEnds.append(try await e.tokenCount(of: acc)) }
+                        let n = segEnds.last!
+                        let lastStart = segEnds.count >= 2 ? segEnds[segEnds.count - 2] : 0
+                        let inLast = ends.filter { $0 > lastStart && $0 < n }
+                        let before = ends.filter { $0 <= lastStart }
+                        let what = "\(layout) context=\(context != nil) h=\(h) text=\(text == short ? "short" : "long") \(ends)"
+                        XCTAssertEqual(ends, ends.sorted(), what)
+                        XCTAssertEqual(ends.last, n, what)
+                        // 最後の区間の中は、2 × 16 以上なら先頭から 16 ごと、未満なら区切らない
+                        if n - lastStart >= 2 * Self.segmentBlock {
+                            XCTAssertEqual(inLast, Array(stride(from: lastStart + Self.segmentBlock, to: n, by: Self.segmentBlock)), what)
+                        } else {
+                            XCTAssertEqual(inLast, [], what)
+                        }
+                        let ctxEnd = context != nil ? [segEnds[0]] : []
+                        let pairEnds = Array(segEnds.dropLast().dropFirst(context != nil ? 1 : 0))
+                        switch layout {
+                        case .structure:
+                            XCTAssertEqual(before, Array(segEnds.dropLast()), what)
+                        case .tail:
+                            XCTAssertEqual(before, ctxEnd, what)
+                        case .alternate:
+                            XCTAssertEqual(before, ctxEnd + pairEnds.enumerated().filter { $0.offset % 2 == 1 }.map(\.element), what)
+                        }
+                    }
+                }
+            }
+            let fallbacks = await e.stats.layoutFallbacks
+            XCTAssertEqual(fallbacks, 0)
+            await e.shutdown()
+        }
+    }
+
+    // 19. `tail` / `alternate` でも、文書翻訳（文脈つき・なし、history 1〜3 件）・末尾の編集の繰り返し・同じプロンプトの再送で
+    //     `.segmentsNoReuse` と出力が完全に一致し、再利用が起きる
+    func testSegmentLayoutsMatchNoReuse() async throws {
+        for layout in [SegmentLayout.tail, .alternate] {
+            let e = try await engine(layout: layout)
+            var prompts: [String] = []
+            for context in [nil, "A notice from the city museum to its members."] as [String?] {
+                var window = HistoryWindow.document(limit: 3)
+                for (k, t) in [p1, p2, p3, p1 + " " + p3, p2 + " " + p1].enumerated() {
+                    prompts.append(try PFML3.buildPrompt(TranslationRequest(text: t, targetLang: "ja", sourceLang: "en",
+                                                                            context: context, history: window.pairs)))
+                    window.append(HistoryPair(source: t, translation: "訳文 \(k)。"))
+                }
+            }
+            let body = p1 + " " + p2 + " "
+            for ending in [p3, "The café closes at five on Friday.", "On Friday, the café closes at five."] {
+                prompts.append(try prompt(body + ending))
+            }
+            prompts.append(prompts.last!)   // 同じプロンプトの再送
+            var outs: [Run] = []
+            for p in prompts { outs.append(try await complete(e, p, maxTokens: 24)) }
+            await e.setPromptCacheReuse(.segmentsNoReuse)
+            for (i, p) in prompts.enumerated() {
+                let ref = try await complete(e, p, maxTokens: 24)
+                XCTAssertEqual(outs[i].text, ref.text, "\(layout) #\(i)")
+            }
+            await e.shutdown()
+            let reused = outs.map(\.stats.reusedTokens)
+            // 文脈つきの文書の 2 件目以降、末尾の編集（2 件目以降）と再送は再利用する
+            for i in 6..<10 { XCTAssertGreaterThan(reused[i], 0, "\(layout) #\(i)") }
+            for i in 11..<14 { XCTAssertGreaterThan(reused[i], 0, "\(layout) #\(i)") }
+            if layout == .alternate {
+                XCTAssertGreaterThan(reused[3], 0, "history 3 件の段落は前の段落の history 2 件を再利用する")
+            }
+        }
     }
 }
 #endif
