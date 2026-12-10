@@ -179,6 +179,28 @@ curl -i http://127.0.0.1:18080/health -H 'Origin: https://example.com'
 `App/Tests/LiveTranslationTests.swift` は入力しながらの翻訳の判定（段落ごとに翻訳するかの振り分け・短文の覚え書きのキーと LRU・検出した原文言語の固定・前の訳を書き換える条件）を検証します。
 `App/Tests/ScrollSyncTests.swift` はスクロール連動の計算（段落対応からの位置の組・翻訳途中の扱い・末尾の合わせ込みの単調性・CRLF / 先頭の空行の段落判定・絵文字を含む位置の補正・末尾だけの書き換え）を検証します。
 
+### Linux での確認（開発用）
+
+Xcode が無い Linux（Swift 6.x のツールチェーン）でも、ビルドできる部分はまとめて確かめられます。
+
+```sh
+apple/scripts/linux-check.sh
+# llama.cpp（include/module.modulemap と lib/）があればエンジン込みの Kit もビルドする
+PLAMO_LLAMA_PREFIX=$HOME/opt/llama apple/scripts/linux-check.sh
+```
+
+1. Core（`PlamoTranslateKit` の `swift build` / `swift test`）
+2. `apple/LinuxTests`（開発用パッケージ。`project.yml` には入れない）: `App/Shared/LiveTranslation.swift`・`ScrollSyncMath.swift` と
+   `App/Tests/LiveTranslationTests.swift`・`ScrollSyncTests.swift` を、シンボリックリンクで実ファイルのままモジュール名 `PlamoTranslateApp` としてビルド・テスト
+   （`import CoreGraphics` は Linux 用の代替モジュールが Foundation を再エクスポートして満たす。PDFKit を使う `FileTextLoader.swift` から
+   `normalizeLineEndings` だけを同じ本文で置き、実ファイルとずれていないかもテストで確かめる）
+3. Apple 専用ファイル（`App/**`・`Sources/PlamoTranslateKit/**`）の `swiftc -parse`（構文のみ）
+4. `PLAMO_LLAMA_PREFIX` があれば `PlamoTranslateKit` ターゲットを `-Xcc -I… -Xswiftc -I… -Xlinker -L… -Xlinker -rpath …` 付きでビルド
+
+最後に `linux-check PASS | core … tests 55/55 | app-helpers … tests 36/36 | parse 33/33 | kit-engine …` の 1 行を出し、失敗があれば 0 以外で終わります。
+`LINUX_CHECK_LOCK=<ファイル>` でビルドを `flock` で直列化、`LINUX_CHECK_BUILD_DIR=<dir>` で差分ビルド（既定は毎回クリーン）、`LINUX_CHECK_WERROR=1` で警告も失敗扱い。
+SwiftUI / AppKit / UIKit の画面や `KitBridge.swift`、`APIRouter.swift`（CoreFoundation の `CFGetTypeID` を使う）は Linux では型検査できないので、Xcode での確認が必要です。
+
 ## トラブルシューティング
 
 - **ビルドで Kit の型名エラー**: Kit との接点は `App/Shared/KitBridge.swift` に集約しています。そこだけ修正してください
