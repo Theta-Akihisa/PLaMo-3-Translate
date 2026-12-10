@@ -371,6 +371,11 @@ swift test $F                                               # エンジンの KV
 
 ### 結論
 
+> **2026-12-10 追記**: 下の比較と新しい指標 R2（文書途中の段落の繰り返し編集）を見て、ユーザーが `structure` を採用した
+> （1 回目の文書途中の編集のガードを final-c の ≤ 1.15 倍に緩め、目標 R2 ≤ 0.45 を追加）。既定は `.segments` ＋ `SegmentLayout.structure` に
+> なり、2 回の全体計測で R1・R2・E1・E3 の目標とガードをすべて満たした（「[ユーザー判断後の確認](#ユーザー判断後の確認structure-を既定に2026-12-10)」）。
+> 以下の結論・表はその前（`tail` が既定だったとき）のもの。
+
 - **主目標 R1（同じ段落の 2 回目以降の編集の TTFT）は 0.240 / 0.241 で達成**（目標 ≤ 0.40、2 回続けて）。既定の構成
   （`.segments` ＋ `SegmentLayout.tail`）ではガードもすべて満たす。
 - **E1・E3 の目標（≤ 0.55）は未達**（既定で 0.730 / 0.730、0.598 / 0.589）。設計どおりにすべての区間を区切る `structure`（反復 1）では
@@ -416,8 +421,8 @@ swift test $F                                               # エンジンの KV
   `.segmentsNoReuse` は同じ区切りで再利用だけをしない（G1 の比較相手）。`.aligned`（位置 0 からの n_ubatch 単位のブロック）・
   `.prefix`・`.off` も同じ仕組みで残した。
 - **`SegmentLayout`**（ブロックの区切り方）と **`segmentBlock`**（既定 128）:
-  - `structure`: 区間ごと（設計どおり）。最後の区間はその先頭から 128 トークンごとに分ける。
-  - `tail`（既定）: 文脈の区間と、最後の区間の中の 128 トークンごとの区切りだけ。history と最後の区間の先頭は 1 ブロックにまとめる。
+  - `structure`（2026-12-10 から既定）: 区間ごと（設計どおり）。最後の区間はその先頭から 128 トークンごとに分ける。
+  - `tail`（2026-12-09 までの既定）: 文脈の区間と、最後の区間の中の 128 トークンごとの区切りだけ。history と最後の区間の先頭は 1 ブロックにまとめる。
   - `alternate`: `tail` に加えて history の 2 件目の後ろでも区切る。
   - 最後の区間は 256 トークン（2 × 128）以上のときだけ分ける（反復 2 から。短い段落のブロックを増やさない）。
 - `Translator.load(..., promptCache:microBatch:segmentBlock:segmentLayout:)` はそのままエンジンに渡す（既定値はエンジンと同じ）。
@@ -503,22 +508,126 @@ history の 2 件目の後ろだけで区切る `alternate`（history のある�
      「文書途中の編集のプロンプトでも再利用できるようにする」（例: 文書翻訳の直後に、各段落のプロンプトの先頭のブロックを別のシーケンスに
      残しておく）を検討する。後者はメモリと実装の複雑さが増える。
 
+### R2（文書途中の段落の繰り返し編集）
+
+ユーザーが `tail` と `structure` を選ぶための追加計測。既存の「文書途中の編集」は、繰り返すたびに文書の最後の段落を送り直して KV を
+文書翻訳の直後の状態に戻す（`midEditRepeats`）ので、どの回も「1 回目の編集」になる。実際の使い方（文書の途中の段落を続けて打ち直す）では、
+2 回目以降は直前の編集の KV が残っている。R2 はこの「2 回目以降」を測る。
+
+- **方法**: 文書を翻訳した直後（`--history document`、doc1 では文書途中の編集の計測の後）に、その文書の途中の段落の最後の文を 5 回続けて
+  書き換え、そのたびに文書全体を `translateDocument` と同じ手順で再送する（他の段落は段落キャッシュに当たり、編集した段落だけを
+  history つきで翻訳する）。KV は戻さない。生成は R1 と同じく 8 トークンで打ち切る（TTFT を測るため。打ち切った訳はキャッシュに入らないので、
+  毎回その段落だけが翻訳される）。1 パスに 3 系列（コーパスの `repeatedMidEdits`）:
+
+  | 系列 | 段落 | history（document 窓） | プロンプト |
+  | --- | --- | --- | --- |
+  | doc1-tech #5 | 英→日 | 2 件 | 約 315 トークン |
+  | doc2-news #11 | 日→英 | 2 件 | 約 300 トークン |
+  | doc4-glossary #6 | 英→日、文脈・用語集つき | 3 件 | 約 290 トークン |
+
+- **R2** = 2〜5 回目の編集の TTFT の中央値（1 パス 12 件）。1 回目の編集の TTFT、decode・再利用したトークン数も記録する。
+  値は計測 3 パスの中央値。`compare.py r2 BASE NEW…`（`track1b` にも `R2_*` として出る）。
+- **計測**: R2 の文書だけを測った（`--no-extras --only doc1-tech --only doc2-news --only doc4-glossary`、慣らし 1 ＋ 計測 3）。
+  `tail` → `structure` → `tail` → `structure` の順に 2 回ずつ。
+- **基準**: R1 の base3-r1 と同じ旧エンジン（a5b911b の `LlamaEngine`、`-DBENCH_BASELINE_ENGINE`）で `--reuse off --history sliding`
+  （history は直前 3 件なので、基準のプロンプトは 333〜434 トークン）。2 回測ったところ R2 が 0.918 / 1.009 秒（A/A 1.10）とばらついたので、
+  2 回の計測 6 パスを合わせた中央値（R2 0.939 秒、1 回目の編集 0.965 秒）を基準にした（`r2-base.json`）。
+
+| 指標 | 基準（旧エンジン） | `tail` a | `tail` b | `structure` a | `structure` b |
+| --- | --- | --- | --- | --- | --- |
+| **R2**（2〜5 回目の編集の TTFT） | 0.939 秒 | 0.845 秒（**0.90**） | 0.783 秒（**0.83**） | 0.301 秒（**0.32**） | 0.283 秒（**0.30**） |
+| 1 回目の編集の TTFT | 0.965 秒 | 0.843 秒（0.87） | 0.789 秒（0.82） | 1.092 秒（1.13） | 0.930 秒（0.96） |
+| 2 回目以降の decode ／ 再利用（トークン、平均） | 358 ／ 0 | 302 ／ 7 | 302 ／ 7 | 80 ／ 230 | 80 ／ 230 |
+| 1 回目の decode ／ 再利用 | 352 ／ 0 | 296 ／ 7 | 296 ／ 7 | 296 ／ 7 | 296 ／ 7 |
+| 系列ごとの R2（doc1 / doc2 / doc4） | — | 0.91 / 0.92 / 0.82 | 0.84 / 0.77 / 0.74 | 0.30 / 0.28 / 0.38 | 0.28 / 0.24 / 0.36 |
+| G1（R2 のプロンプト列、再利用あり／なし） | — | **18/18** | — | **18/18** | — |
+
+括弧内は基準に対する比。ばらつき（計測 3 パスの (最大−最小)/中央値）は R2 で 4〜15%、1 回目の編集で 4〜8%。
+この間にコンテナの速さが変わっており（文書の生成速度が a の回 21 tok/s、b の回 24 tok/s）、同じ構成の a / b の差（`tail` 8%、
+`structure` 6%、1 回目の編集では 7〜17%）はおもにそのため。`tail` と `structure` の比較は、同じ回（a どうし、b どうし）で見るのがよい。
+
+- `tail` の R2 が基準より 10〜17% 速いのは、history の窓（document 窓で 2〜3 件、基準は 3 件）でプロンプトが短いためで、再利用は
+  doc4 の文脈の区間（22 トークン）だけ。2 回目以降も 1 回目とほぼ同じ量を decode する。
+- `structure` では、2 回目以降は「ヘッダ＋history の各組」の区間（230 トークン）を再利用し、最後の区間（入力＋出力ヘッダ、62〜102 トークン）
+  だけを decode するので、R2 は基準の 0.30〜0.32 倍。1 回目の編集では再利用できるもの（直前の KV は文書の最後の段落）が無く、
+  同じ量を区切りの数だけ多くのブロックで decode するので、同じ回の `tail` より遅い（a 1.30 倍、b 1.18 倍。3 系列 × 3 パスの中央値で、
+  ばらつきが大きい。生成 1 トークンで同じプロンプトを交互に 36 回ずつ送った A/B では 1.142 倍。「計測の追加」の A/B 表）。
+- **G1**: 各回の R2 のプロンプト列（各系列の直前のプロンプト ＋ 5 回の編集 × 3 系列 = 18 件。生成は最大 2048 トークン）を、
+  同じ区切りの再利用なし（`segments-noreuse`）と再利用あり（`segments`）で送り直した（`--replay-kind midReedit`）。
+  `tail` 18/18、`structure` 18/18 がバイト単位で一致（decode は `tail` 5126 → 5016、`structure` 5133 → 2355 トークン）。
+
+**選ぶときの目安（中立の整理）**: `structure` は、文書途中の段落を続けて編集するとき（2 回目以降）と文書翻訳（E1・E3）で速く、
+最初の 1 回の文書途中の編集だけ、区切り 2〜3 つ分（1 つ約 40 ms）遅い（約 +14%、この CPU・3 スレッドで 100〜150 ms）。
+`tail` は 1 回目の編集の上乗せが無い代わりに、文書途中の段落を何度編集しても毎回ほぼ全体を decode する（R2 は基準の 0.83〜0.90 倍）。
+同じ段落の末尾の編集（R1、history なし）はどちらも同じ区切りで、差は無い。GPU（Metal）では 1 ブロックの固定費の割合が違うので、
+実機で差が変わりうる。
+
+### ユーザー判断後の確認（`structure` を既定に、2026-12-10）
+
+ユーザーが `structure` を採用し、1 回目の文書途中の編集のガードを final-c の ≤ 1.15 倍に緩め、目標 R2 ≤ 0.45 を加えた
+（E1・E3 の目標は ≤ 0.55 のまま。[README.md](README.md) トラック 1b）。`LlamaEngine.defaultSegmentLayout` を `.structure` にし
+（`Translator.load` はエンジンの既定をそのまま使う。`tail` は `segmentLayout: .tail` で選べる）、既定の構成（`--reuse segments
+--history document`、`--segment-layout` なし）で全体の計測を 2 回続けて行った（`t1b-structure-default-a` / `-b`）。
+
+比の基準は定義どおり base3（E 系・ガード）、base3-r1（R1）、R2 の基準 `r2-base`（上の R2 節）、final-c（文書途中の編集）。
+この日のコンテナは base3・final-c を記録したときより速く（文書の生成速度が base3 の 1.18〜1.21 倍。コードの生成経路は変わっていない）、
+記録済みの基準に対する比は良く出すぎる。そこで同じ時間帯に、旧エンジン（`--reuse off --history sliding`、base3 と同じ作り方）と
+final-c と同じ構成（`--reuse aligned --history document`）も測り直し（`t1b-base3-now` / `t1b-aligned-now`。出力はそれぞれ base3・final-c と
+66/66 段落で一致）、それに対する比も示す（「同時刻比」）。
+
+| 指標 | 目標・ガード | a | b | 同時刻比 a / b | 判定 |
+| --- | --- | --- | --- | --- | --- |
+| R1 繰り返し編集の TTFT | ≤ 0.40 | 0.183 秒（**0.194**） | 0.193 秒（**0.205**） | 0.204 / 0.216 | 達成 |
+| R2 文書途中の段落の繰り返し編集 | ≤ 0.45 | 0.272 秒（**0.289**） | 0.273 秒（**0.291**） | 0.257 / 0.258 | 達成 |
+| E1 プロンプトトークン／文書 | ≤ 0.55 | 1956（**0.474**） | 1956（**0.474**） | 0.474 / 0.474 | 達成 |
+| E3 TTFT 中央値（k ≥ 4） | ≤ 0.55 | 0.427 秒（**0.474**） | 0.431 秒（**0.478**） | 0.476 / 0.480 | 達成（余裕は 0.07） |
+| E1 改訂目標（ガード） | ≤ 0.75 | 0.474 | 0.474 | 0.474 / 0.474 | 合格 |
+| E2 文書の翻訳時間（ガード） | ≤ 0.93 | 28.1 秒（0.742） | 27.6 秒（0.728） | 0.770 / 0.755 | 合格 |
+| E3 改訂目標（ガード） | ≤ 0.65 | 0.474 | 0.478 | 0.476 / 0.480 | 合格 |
+| 1 回目の文書途中の編集（final-c 比） | ≤ 1.15 | 0.869 秒（0.972） | 0.904 秒（1.011） | 0.886 / 0.922 | 合格 |
+| 初回 TTFT（速さ） | ≥ 0.97 | 1.114 | 1.038 | 1.186 / 1.105 | 合格 |
+| 初回の生成速度 ／ 文書の生成速度 | ≥ 0.97 | 1.215 ／ 1.181 | 1.117 ／ 1.205 | 1.152 ／ 1.129、1.060 ／ 1.153 | 合格 |
+| 最大メモリ（匿名 ／ VmHWM） | ≤ 1.05 | 0.951 ／ 0.986 | 0.952 ／ 0.986 | 0.950 / 0.951（匿名） | 合格 |
+| G1（a のプロンプト列 118 件、再利用あり／なし） | 100% | **118/118** | — | — | 合格 |
+| G2 chrF（base3 59.70） | 低下 ≤ 1.0 | 59.37（−0.33） | 59.37（−0.33） | — | 合格 |
+| G2 空・途中切れ ／ 長さ比 | 増えない ／ 0.5〜2.0 | 0 ／ 0、0.74〜1.08 | 0 ／ 0、0.74〜1.08 | — | 合格 |
+
+- **目標 4 つ（R1・R2・E1・E3）とガードは 2 回とも満たした**（`compare.py track1b` の `all_targets_met` / `all_guards_ok` が 2 回とも true。
+  同時刻の基準に対しても同じ）。E3 は 0.474〜0.480 で、目標まで 0.07 の余裕。反復 1（`it1-structure`、別の日の計測）では 0.546 と
+  ぎりぎりだったので、E3 はこの環境の速さのばらつき（計測 3 回で 3〜17%）の影響を受けやすい。同時刻比でも 0.48 なので、今回の達成は
+  環境の速さだけによるものではない。
+- R2 の基準は、R2 の文書だけを測った `r2-base`（0.939 秒）。全体の計測の旧エンジン（`t1b-base3-now`）では R2 が 1.058 秒（ばらつき 20%）で、
+  それに対しては 0.257 / 0.258。
+- 1 回目の文書途中の編集は、この計測（1 パス 3 回）ではばらつき（7〜31%）に埋もれて final-c との差が見えない。区切りの数による差は
+  上の A/B（生成 1 トークン、各 36 回）の 1.142 倍がいちばん正確な値で、緩めたガード（≤ 1.15）にほぼ余裕なく収まる。
+- G1 は既定の構成で、文書 4 本・文書途中の編集・R1・R2・E4 を含む 1 パス目のプロンプト列 118 件をすべて再生して確かめた
+  （decode 26682 → 13365 トークン）。R2 のプロンプト列だけの G1 は上の R2 節（18/18）。
+- `EngineKVTests` 19 件すべて成功（テスト 11 は既定の `structure` と `tail` の両方で 28/28 一致。既定が `structure` であることも確かめる）。
+  `linux-check`: **PASS**（Core テスト 123/123（`contextPrefix` のテスト 1 件を追加）、app-helpers 36/36、parse 33/33、kit-engine 警告 0）。
+
 ### 再現手順（トラック 1b）
 
 ```sh
 cd apple/Bench && swift build -c release $F
 B=.build/release/plamo-bench
-$B --corpus corpus --label t1b --out t1b.json --history document --reuse segments   # エンジンの既定（tail、C = 128）
-$B --corpus corpus --label st  --out st.json  --history document --reuse segments --segment-layout structure
+$B --corpus corpus --label t1b --out t1b.json --history document --reuse segments   # エンジンの既定（structure、C = 128）
+$B --corpus corpus --label tl  --out tl.json  --history document --reuse segments --segment-layout tail
 $B --corpus corpus --label nr  --out nr.json  --history document --reuse segments-noreuse --segment-layout structure
 $B --corpus corpus --label g1-off --out g1-off.json --reuse segments-noreuse --replay t1b.json
 $B --corpus corpus --label g1-on  --out g1-on.json  --reuse segments         --replay t1b.json
-python3 scripts/compare.py track1b base3.json t1b.json final-c.json base3-r1.json   # R1・E1〜E3・ガード・G2
+python3 scripts/compare.py track1b base3.json t1b.json final-c.json base3-r1.json r2-base.json   # R1・R2・E1〜E3・ガード・G2
 python3 scripts/compare.py g1 g1-off.json g1-on.json
+# R2 だけ（R2 の文書だけを翻訳し、続けて編集する）と、そのプロンプト列の G1
+R2DOCS="--no-extras --only doc1-tech --only doc2-news --only doc4-glossary"
+$B --corpus corpus --label r2 --out r2.json --history document --reuse segments $R2DOCS
+$B --corpus corpus --label g1r2-off --out g1r2-off.json --reuse segments-noreuse --replay r2.json --replay-kind midReedit
+$B --corpus corpus --label g1r2-on  --out g1r2-on.json  --reuse segments         --replay r2.json --replay-kind midReedit
+python3 scripts/compare.py r2 r2-base.json r2.json
+python3 scripts/compare.py g1 g1r2-off.json g1r2-on.json
 ```
 
 base3-r1 は、今の Core とベンチに a5b911b の `LlamaEngine.swift` を入れて `-Xswiftc -DBENCH_BASELINE_ENGINE` でビルドし、
-`--reuse off --history sliding` で測った。
+`--reuse off --history sliding` で測った。R2 の基準 `r2-base` と `t1b-base3-now` も同じビルドで（`r2-base` は上の `$R2DOCS` を付けて）測った。
 
 ### データ（トラック 1b）
 
@@ -528,3 +637,9 @@ base3-r1 は、今の Core とベンチに a5b911b の `LlamaEngine.swift` を�
 - `g1-t1b-tail-off.json` / `g1-t1b-tail-on.json`、`g1-t1b-structure-off.json` / `g1-t1b-structure-on.json`: G1
 - `t1b-ab.md`: 文書途中の編集・初回の A/B、ブロック数と速さの小さな計測
 - `llamabench-small-batches.md`: `llama-bench` の小さなバッチ（ubatch の固定費）
+- `r2-base.json`（`r2-base-a.json` ＋ `r2-base-b.json` の計測パスを合わせたもの）: R2 の基準（旧エンジン）
+- `r2-tail-a.json` / `r2-tail-b.json`、`r2-structure-a.json` / `r2-structure-b.json`: R2 の比較（R2 の文書だけ）
+- `g1-r2-tail-off.json` / `g1-r2-tail-on.json`、`g1-r2-structure-off.json` / `g1-r2-structure-on.json`: R2 のプロンプト列の G1
+- `t1b-structure-default-a.json` / `t1b-structure-default-b.json`: `structure` を既定にした後の全体計測 2 回、
+  `g1-t1b-structure-default-off.json` / `g1-t1b-structure-default-on.json`: その G1（118 件）
+- `t1b-base3-now.json` / `t1b-aligned-now.json`: 同じ時間帯に測り直した基準（旧エンジン）と final-c と同じ構成
