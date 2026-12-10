@@ -1,5 +1,8 @@
 #if canImport(llama)
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#endif
 import llama
 import PlamoTranslateCore
 
@@ -100,6 +103,52 @@ private final class GenerationRegistry: @unchecked Sendable {
     }
 }
 
+/// 1 リクエストのキャンセル状態（`completeEvents` のタスクのキャンセルで立つ）。
+private final class CancelToken: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        lock.unlock()
+    }
+}
+
+/// `llama_set_abort_callback` に渡す状態。実行中のリクエストのトークンを持ち、それがキャンセルされたら
+/// `llama_decode` の計算を途中で止めさせる（長いプロンプトの decode を待たずにキャンセルを返すため）。
+/// エンジンが（コンテキストより長く）強参照で保持し、コールバックには `Unmanaged` の非保持ポインタだけを渡す。
+private final class DecodeAbortState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var token: CancelToken?
+
+    func begin(_ t: CancelToken) {
+        lock.lock()
+        token = t
+        lock.unlock()
+    }
+
+    func end() {
+        lock.lock()
+        token = nil
+        lock.unlock()
+    }
+
+    /// llama.cpp の計算スレッドから呼ばれる
+    var shouldAbort: Bool {
+        lock.lock()
+        let t = token
+        lock.unlock()
+        return t?.isCancelled ?? false
+    }
+}
+
 /// llama.cpp のモデル／コンテキストを 1 つ保持する。actor なのでリクエストは直列化される。
 public actor LlamaEngine {
     // C ポインタは init で設定後、actor 内からのみ使う（shutdown または deinit で解放）。
@@ -110,6 +159,8 @@ public actor LlamaEngine {
     /// shutdown で C 側のリソースを解放済みか
     private var released = false
     private nonisolated let registry = GenerationRegistry()
+    /// `llama_decode` の中断判定（`ctx` の abort コールバックが非保持ポインタで参照する。`ctx` より先に解放しない）
+    private nonisolated let abortState = DecodeAbortState()
     public nonisolated let contextLength: Int
     /// 累積カウンタ（`stats` で読む）
     private var counters = EngineStats()
@@ -135,11 +186,30 @@ public actor LlamaEngine {
     /// 再利用の無いリクエスト（文書途中の編集など）が遅くなる。計測は docs/benchmarks/engine.md。
     public static let defaultMicroBatch = 512
 
+    /// KV キャッシュの再利用方式の既定値。`aligned` は出力を変えない（n_ubatch 512 で 600〜1500 トークンの
+    /// プロンプトでも全体 decode と完全一致することを確認済み。docs/benchmarks/engine.md）。
+    public static let defaultPromptCache: PromptCacheReuse = .aligned
+
+    /// `threads` を省略したときのスレッド数（1〜8 に丸める前）。Apple では性能コアの数（取れなければ論理コア数 − 1）、
+    /// それ以外では論理コア数 − 1。
+    static func defaultThreadCount() -> Int {
+        #if canImport(Darwin)
+        var n: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        if sysctlbyname("hw.perflevel0.physicalcpu", &n, &size, nil, 0) == 0, n > 0 {
+            return Int(n)
+        }
+        #endif
+        return ProcessInfo.processInfo.activeProcessorCount - 1
+    }
+
     /// - Parameters:
+    ///   - threads: 計算スレッド数（省略時は `defaultThreadCount()`）。
     ///   - promptCache: 直前のリクエストの KV キャッシュの再利用方式（`PromptCacheReuse`）。
     ///   - microBatch: `n_ubatch`（プロンプトを一度に計算するトークン数）。
     public init(modelURL: URL, contextLength: Int = 8192, gpuLayers: Int32 = 99, threads: Int? = nil,
-                promptCache: PromptCacheReuse = .aligned, microBatch: Int = LlamaEngine.defaultMicroBatch) throws {
+                promptCache: PromptCacheReuse = LlamaEngine.defaultPromptCache,
+                microBatch: Int = LlamaEngine.defaultMicroBatch) throws {
         Self.ensureBackend()
 
         var mp = llama_model_default_params()
@@ -148,7 +218,7 @@ public actor LlamaEngine {
             throw LlamaEngineError.modelLoadFailed(modelURL.lastPathComponent)
         }
 
-        let nThreads = Int32(max(1, min(threads ?? (ProcessInfo.processInfo.activeProcessorCount - 1), 8)))
+        let nThreads = Int32(max(1, min(threads ?? Self.defaultThreadCount(), 8)))
         var cp = llama_context_default_params()
         cp.n_ctx = UInt32(contextLength)
         cp.n_batch = UInt32(max(512, min(contextLength, 2048)))
@@ -172,6 +242,12 @@ public actor LlamaEngine {
         self.contextLength = Int(llama_n_ctx(c))
         self.promptCache = promptCache
         self.microBatch = Int(llama_n_ubatch(c))
+        // キャンセルされたリクエストの decode を途中で止める（llama_decode は 2 を返す）。
+        // abortState はこのインスタンスが ctx の解放まで保持するので、非保持ポインタで足りる
+        llama_set_abort_callback(c, { data in
+            guard let data else { return false }
+            return Unmanaged<DecodeAbortState>.fromOpaque(data).takeUnretainedValue().shouldAbort
+        }, Unmanaged.passUnretained(abortState).toOpaque())
     }
 
     deinit {
@@ -293,9 +369,15 @@ public actor LlamaEngine {
             let task = registry.start { id in
                 Task.detached(priority: .userInitiated) { [self] in
                     defer { registry.remove(id) }
+                    let token = CancelToken()
                     do {
-                        try await self.run(prompt: prompt, maxTokens: maxTokens, stop: stop) { event in
-                            continuation.yield(event)
+                        // キャンセルは actor の外（任意のスレッド）でトークンに立て、実行中の llama_decode を止めさせる
+                        try await withTaskCancellationHandler {
+                            try await self.run(prompt: prompt, maxTokens: maxTokens, stop: stop, cancel: token) { event in
+                                continuation.yield(event)
+                            }
+                        } onCancel: {
+                            token.cancel()
                         }
                         continuation.finish()
                     } catch {
@@ -332,9 +414,12 @@ public actor LlamaEngine {
         }
     }
 
-    private func run(prompt: String, maxTokens: Int, stop: [String], emit: @Sendable (CompletionEvent) -> Void) throws {
+    private func run(prompt: String, maxTokens: Int, stop: [String], cancel: CancelToken,
+                     emit: @Sendable (CompletionEvent) -> Void) throws {
         guard !released else { throw CancellationError() }
         try Task.checkCancellation()
+        abortState.begin(cancel)
+        defer { abortState.end() }
         var tokens = try tokenize(prompt)
         counters.requests += 1
         counters.promptTokens += tokens.count
@@ -350,10 +435,16 @@ public actor LlamaEngine {
         let reused = prepareKV(for: tokens)
         counters.reusedTokens += reused
         llama_sampler_reset(sampler)
-        // decode に失敗した場合、KV の中身は kvTokens と一致する保証がないので破棄する
-        // （キャンセルは decode の合間でしか起きないので、そのときの KV は kvTokens と一致している）
+        // decode に失敗・中断した場合、KV の中身は kvTokens と一致する保証がないので破棄する
+        // （decode の合間でのキャンセルなら、そのときの KV は kvTokens と一致している）
         var kvConsistent = true
         defer { if !kvConsistent { clearKV() } }
+        /// llama_decode の戻り値を確かめる。2 はキャンセル（abort コールバック）による中断
+        func check(_ rc: Int32) throws {
+            guard rc != 0 else { return }
+            if rc == 2 && cancel.isCancelled { throw CancellationError() }
+            throw LlamaEngineError.decodeFailed(rc)
+        }
 
         let nBatch = Int(llama_n_batch(ctx))
         var decoded = reused
@@ -366,7 +457,7 @@ public actor LlamaEngine {
                 let batch = llama_batch_get_one(p.baseAddress! + decoded, Int32(end - decoded))
                 return llama_decode(ctx, batch)
             }
-            if rc != 0 { throw LlamaEngineError.decodeFailed(rc) }
+            try check(rc)
             kvTokens.append(contentsOf: tokens[decoded..<end])
             kvConsistent = true
             // n_batch は n_ubatch の倍数なので、位置 0（またはブロック境界）から続けて decode した
@@ -398,7 +489,7 @@ public actor LlamaEngine {
             let rc: Int32 = withUnsafeMutablePointer(to: &t) { p in
                 llama_decode(ctx, llama_batch_get_one(p, 1))
             }
-            if rc != 0 { throw LlamaEngineError.decodeFailed(rc) }
+            try check(rc)
             kvTokens.append(token)
             kvConsistent = true
         }

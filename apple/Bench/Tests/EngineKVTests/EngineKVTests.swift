@@ -214,5 +214,176 @@ final class EngineKVTests: XCTestCase {
         XCTAssertEqual(b.stats.promptTokensDecoded, b.stats.promptTokens)
         XCTAssertEqual(a.text, b.text)
     }
+
+    // MARK: - n_ubatch 512（既定）と長いプロンプト
+
+    /// 既定の n_ubatch（512）のエンジン。長いプロンプト用にコンテキストを広げる。テストごとに作って閉じる
+    private func engine512() async throws -> LlamaEngine {
+        guard let path = ProcessInfo.processInfo.environment["PLAMO_MODEL"], !path.isEmpty else {
+            throw XCTSkip("PLAMO_MODEL is not set")
+        }
+        return try LlamaEngine(modelURL: URL(fileURLWithPath: path), contextLength: 4096, threads: 3)
+    }
+
+    /// 長い段落（英語、1 段落 90〜100 トークン程度）。文脈・入力・history を組み合わせて 600〜1500 トークンのプロンプトを作る
+    private static let longParagraphs = [
+        "The city of Harrowgate began replacing its water mains in the spring, starting with the oldest district near the river. Engineers estimate that nearly a third of the pipes there were laid more than ninety years ago, and many of them are made of cast iron that has grown brittle with age. During the first month, crews dug up four streets, installed temporary pipes along the pavement, and connected each house to the temporary line before the old main was cut. Residents were warned that the water might look cloudy for a few hours after each connection, and that this was caused by air in the pipes rather than by any contamination.",
+        "To keep traffic moving, the work is divided into sections of roughly two hundred meters. Each section is closed for no more than three weeks, and the contractor must restore the road surface before moving on to the next one. Buses have been rerouted around the closed sections, and the city has published a map that is updated every Friday afternoon. Shop owners on the affected streets were initially worried about losing customers, but the council agreed to keep at least one lane open for deliveries and to place signs showing that the shops remain open during the construction period.",
+        "The new pipes are made of ductile iron with a cement lining, which engineers expect to last at least a century. They are also slightly larger in diameter than the old ones, allowing the network to handle the growing demand from new apartment buildings in the area. At every junction, the crews are installing valves that can isolate a short stretch of pipe, so that future repairs will affect only a few dozen households instead of an entire neighborhood. Sensors fitted to the valves report pressure and flow to a control room, where operators can spot a leak within minutes.",
+        "Funding for the project comes from three sources. About half is covered by a national infrastructure grant, a quarter by a long-term loan that will be repaid through water bills over thirty years, and the remainder by the city's own reserves. The council has promised that the average household bill will rise by no more than four percent per year during the construction period. Critics argue that the city should have started the work a decade ago, when interest rates were lower, while supporters point out that the grant program did not exist at that time.",
+        "One unexpected discovery slowed the work in the second month. While excavating beneath the old market square, a crew uncovered the stone foundations of a building that historians believe was a customs house from the seventeenth century. Under national law, construction had to stop until archaeologists could record the site. The excavation took eleven days, and the city decided to reroute the new main around the foundations rather than remove them. A small glass panel will be installed in the pavement so that visitors can see part of the old stonework after the square is restored.",
+        "Residents can follow the progress of the project online or attend the monthly information evenings held at the public library. At each meeting, the project manager explains which streets will be closed next, answers questions about water interruptions, and collects complaints about noise or blocked driveways. Most complaints so far have concerned early-morning deliveries of materials, and the contractor has agreed not to begin work before seven o'clock on weekdays or before nine on Saturdays. No work is carried out on Sundays or public holidays, except in emergencies such as a burst main.",
+        "Water quality is tested at twelve points across the district every day while the work is under way. Samples are analyzed for bacteria, chlorine levels, and metals such as lead and iron, and the results are published on the city's website within forty-eight hours. So far, every sample has met the national drinking water standards. Households that still have lead service pipes between the main and the house are being offered a free replacement, and around six hundred families have already accepted the offer. Those who decline are given a filter and advice on running the tap before drinking.",
+        "The second phase of the project will begin next year and cover the hillside neighborhoods to the north. The pipes there are newer, but the steep streets make excavation more difficult and more expensive. Engineers are considering a technique in which a new plastic pipe is pulled through the old one, avoiding the need to open a trench along the entire length of the street. If the trial on two streets is successful, the method could reduce the cost of the second phase by as much as a fifth and shorten the time each street is closed from three weeks to five days.",
+        "When the entire project is finished, the city expects to lose far less treated water to leaks. At present, nearly a quarter of the water that leaves the treatment plant never reaches a tap, which is well above the national average. Cutting these losses will allow the plant to postpone an expensive expansion that would otherwise be needed within ten years. The council also hopes that the experience gained in Harrowgate will be useful to neighboring towns, several of which face similar problems with aging pipes and have already asked to visit the construction sites.",
+    ]
+
+    /// 編集再送用の末尾の文（最後の文だけを入れ替える）
+    private static let editedEndings = [
+        "The council will review the results of the project at the end of each year.",
+        "The council will publish a full report on the project when the first phase is complete.",
+        "A review of the project's costs is planned for the autumn.",
+        "The mayor described the project as the most important investment in the city for a generation.",
+        "Opposition councillors have asked for an independent audit of the contracts.",
+        "Further information is available from the city's customer service center.",
+        "The next information evening will be held on the first Tuesday of next month.",
+        "Several schools have arranged visits to the construction sites for their pupils.",
+        "Local newspapers have followed the project closely since it began.",
+        "The contractor expects to finish the first phase two months ahead of schedule.",
+    ]
+
+    private struct Case {
+        var name: String
+        var prompt: String
+        var run: Run
+        var seconds: Double
+    }
+
+    private static func ms(_ d: Duration) -> Double {
+        Double(d.components.seconds) * 1000 + Double(d.components.attoseconds) * 1e-15
+    }
+
+    private func timed(_ e: LlamaEngine, _ name: String, _ prompt: String, maxTokens: Int) async throws -> Case {
+        let start = ContinuousClock.now
+        let r = try await complete(e, prompt, maxTokens: maxTokens)
+        return Case(name: name, prompt: prompt, run: r, seconds: Self.ms(ContinuousClock.now - start) / 1000)
+    }
+
+    // 11. n_ubatch 512（既定）・600〜1500 トークンのプロンプトで、`.aligned` が実際に再利用し、
+    //     同じプロンプト列を `.off` で送った出力とバイト単位で一致する（G1 の長いプロンプト版）
+    func testAligned512LongPromptsMatchFullDecode() async throws {
+        let e = try await engine512()
+        let ps = Self.longParagraphs
+        let maxTokens = 80
+        var cases: [Case] = []
+
+        await e.setPromptCacheReuse(.aligned)
+        // A / B: 長い文脈（6 段落、512 トークン超）＋ history を 1〜2 件で回す文書翻訳（`HistoryWindow.document(limit: 2)`）。
+        // 文脈が 1 ブロックを超えるので、history を縮めた段落でも先頭のブロックを再利用する
+        for (label, contextRange, inputs) in [("A", 3..<9, Array(0..<9)), ("B", 0..<6, Array((0..<9).reversed()))] {
+            let context = ps[contextRange].joined(separator: " ")
+            var window = HistoryWindow.document(limit: 2)
+            for i in inputs {
+                let req = TranslationRequest(text: ps[i], targetLang: "ja", sourceLang: "en", context: context,
+                                             history: window.pairs)
+                let c = try await timed(e, "\(label)\(i)", try PFML3.buildPrompt(req), maxTokens: maxTokens)
+                cases.append(c)
+                window.append(HistoryPair(source: ps[i], translation: PFML3.cleanOutput(c.run.text)))
+            }
+        }
+        // C: 7 段落の長い入力の最後の文だけを入れ替えて再送する
+        let body = ps[0..<7].joined(separator: " ")
+        for (k, ending) in Self.editedEndings.enumerated() {
+            let p = try prompt(body + " " + ending)
+            cases.append(try await timed(e, "C\(k)", p, maxTokens: maxTokens))
+        }
+
+        await e.setPromptCacheReuse(.off)
+        var identical = 0
+        var secondsOff = 0.0
+        for c in cases {
+            let ref = try await timed(e, c.name, c.prompt, maxTokens: maxTokens)
+            secondsOff += ref.seconds
+            XCTAssertEqual(c.run.text, ref.run.text, "\(c.name): reuse changed the output")
+            XCTAssertEqual(ref.run.stats.reusedTokens, 0)
+            if c.run.text == ref.run.text { identical += 1 }
+        }
+        await e.shutdown()
+
+        let sizes = cases.map(\.run.stats.promptTokens).sorted()
+        let reused = cases.reduce(0) { $0 + $1.run.stats.reusedTokens }
+        let reusedCases = cases.filter { $0.run.stats.reusedTokens > 0 }.count
+        let decoded = cases.reduce(0) { $0 + $1.run.stats.promptTokensDecoded }
+        let secondsOn = cases.reduce(0) { $0 + $1.seconds }
+        print("G1-512: identical \(identical)/\(cases.count), prompt tokens min \(sizes.first!) "
+              + "median \(sizes[sizes.count / 2]) max \(sizes.last!), reused \(reused) tokens in \(reusedCases) cases, "
+              + "decoded aligned \(decoded) / off \(sizes.reduce(0, +)), "
+              + String(format: "time aligned %.1f s / off %.1f s", secondsOn, secondsOff))
+        for c in cases {
+            print("  \(c.name): prompt \(c.run.stats.promptTokens) reused \(c.run.stats.reusedTokens) "
+                  + "generated \(c.run.stats.generatedTokens)")
+        }
+        XCTAssertGreaterThanOrEqual(cases.count, 20)
+        XCTAssertEqual(identical, cases.count)
+        XCTAssertGreaterThanOrEqual(sizes.first!, 600)
+        XCTAssertLessThanOrEqual(sizes.last!, 1500)
+        // 各系列（A・B・C）の最初の 1 件以外はすべてブロックを再利用している
+        XCTAssertEqual(reusedCases, cases.count - 3)
+        for c in cases {
+            XCTAssertEqual(c.run.stats.reusedTokens % LlamaEngine.defaultMicroBatch, 0)
+            XCTAssertEqual(c.run.stats.reusedTokens + c.run.stats.promptTokensDecoded, c.run.stats.promptTokens)
+        }
+    }
+
+    // 12. 長いプロンプトの decode 中にキャンセルすると、decode の完了を待たずにエンジンが空き、
+    //     KV は捨てられて、次のリクエストは新しいエンジンと同じ出力になる
+    func testCancelDuringLongPromptDecode() async throws {
+        let e = try await engine512()
+        let ps = Self.longParagraphs
+        // 約 1800 トークン（n_batch 2048 の 1 回の llama_decode に収まる = abort コールバックが無いと途中で止められない）
+        let long = try prompt((ps + ps).joined(separator: " "))
+        let n = try await e.tokenCount(of: long)
+        XCTAssertGreaterThan(n, 1500)
+        XCTAssertLessThan(n, 2048)
+
+        // プロンプト全体の decode にかかる時間（maxTokens 1: decode と 1 トークンのサンプリングだけ）
+        await e.setPromptCacheReuse(.off)
+        var start = ContinuousClock.now
+        _ = try await complete(e, long, maxTokens: 1)
+        let full = Self.ms(ContinuousClock.now - start)
+
+        await e.setPromptCacheReuse(.aligned)
+        _ = try await complete(e, try prompt(ps[0]), maxTokens: 4)   // KV に何か入った状態から始める
+        let before = await e.stats
+        let consumer = Task {
+            for try await _ in e.completeEvents(prompt: long, maxTokens: 64, stop: PFML3.stopStrings) {}
+        }
+        try await Task.sleep(for: .milliseconds(300))
+        start = ContinuousClock.now
+        consumer.cancel()
+        _ = await e.stats   // actor が空く（run が抜ける）まで待つ
+        let latency = Self.ms(ContinuousClock.now - start)
+        let after = await e.stats
+        print(String(format: "cancel: %d prompt tokens, full decode %.0f ms, engine free %.0f ms after cancel",
+                     n, full, latency))
+        XCTAssertEqual(after.requests, before.requests + 1)
+        XCTAssertEqual(after.promptTokensDecoded, before.promptTokensDecoded, "the aborted decode must not count")
+        XCTAssertEqual(after.generatedTokens, before.generatedTokens)
+        XCTAssertLessThan(latency, max(full / 4, 100))
+
+        // 次のリクエスト: 中断した decode の KV は捨てられている（再利用 0）、出力は新しいエンジンと同じ
+        let next = try prompt(ps[2] + " " + ps[3])
+        let b = try await complete(e, next)
+        XCTAssertEqual(b.stats.reusedTokens, 0)
+        let b2 = try await complete(e, long, maxTokens: 24)
+        await e.shutdown()
+        let f = try await engine512()
+        let ref = try await complete(f, next)
+        let ref2 = try await complete(f, long, maxTokens: 24)
+        await f.shutdown()
+        XCTAssertFalse(b.text.isEmpty)
+        XCTAssertEqual(b.text, ref.text)
+        XCTAssertEqual(b2.text, ref2.text)
+    }
 }
 #endif
