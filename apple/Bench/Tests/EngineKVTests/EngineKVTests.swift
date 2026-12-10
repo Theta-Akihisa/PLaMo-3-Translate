@@ -16,7 +16,8 @@ final class EngineKVTests: XCTestCase {
     private static let block = 32
     /// テスト用の `segmentBlock`（最後の区間を分ける大きさ）。短いプロンプトでも複数ブロックになるよう小さくする
     private static let segmentBlock = 16
-    // 共有エンジンの `segments` は区間ごとに区切る `.structure`（既定の `.tail` は 11・12・18・19 で確かめる）
+    // 共有エンジンの `segments` は区間ごとに区切る `.structure`（既定と同じ。n_ubatch 512 の既定のエンジンは 11・12、
+    // `.tail` は 11・18・19 で確かめる）
 
     private func engine(_ mode: PromptCacheReuse) async throws -> LlamaEngine {
         guard let path = ProcessInfo.processInfo.environment["PLAMO_MODEL"], !path.isEmpty else {
@@ -221,10 +222,14 @@ final class EngineKVTests: XCTestCase {
 
     // MARK: - n_ubatch 512（既定）と長いプロンプト
 
-    /// 既定の設定（`.segments`・`.tail`、n_ubatch 512、segmentBlock 128）のエンジン。長いプロンプト用にコンテキストを広げる。テストごとに作って閉じる
-    private func engine512() async throws -> LlamaEngine {
+    /// 既定の設定（`.segments`・`.structure`、n_ubatch 512、segmentBlock 128）のエンジン（`layout` を渡せば区切り方だけ変える）。
+    /// 長いプロンプト用にコンテキストを広げる。テストごとに作って閉じる
+    private func engine512(layout: SegmentLayout? = nil) async throws -> LlamaEngine {
         guard let path = ProcessInfo.processInfo.environment["PLAMO_MODEL"], !path.isEmpty else {
             throw XCTSkip("PLAMO_MODEL is not set")
+        }
+        if let layout {
+            return try LlamaEngine(modelURL: URL(fileURLWithPath: path), contextLength: 4096, threads: 3, segmentLayout: layout)
         }
         return try LlamaEngine(modelURL: URL(fileURLWithPath: path), contextLength: 4096, threads: 3)
     }
@@ -273,10 +278,17 @@ final class EngineKVTests: XCTestCase {
         return Case(name: name, prompt: prompt, run: r, seconds: Self.ms(ContinuousClock.now - start) / 1000)
     }
 
-    // 11. 既定（`.segments`・`.tail`、n_ubatch 512、最後の区間を 128 トークンごと）・600〜1500 トークンのプロンプトで、実際に再利用し、
-    //     同じプロンプト列を `.segmentsNoReuse`（同じ区切りで毎回全体を decode）で送った出力とバイト単位で一致する（G1 の長いプロンプト版）
+    // 11. 既定（`.segments`・`.structure`、n_ubatch 512、最後の区間を 128 トークンごと）と、区切りだけ `.tail` にしたエンジンで、
+    //     600〜1500 トークンのプロンプトを実際に再利用し、同じプロンプト列を `.segmentsNoReuse`（同じ区切りで毎回全体を decode）で
+    //     送った出力とバイト単位で一致する（G1 の長いプロンプト版）
     func testSegments512LongPromptsMatchNoReuse() async throws {
-        let e = try await engine512()
+        XCTAssertEqual(LlamaEngine.defaultSegmentLayout, .structure)
+        try await checkSegments512LongPrompts(layout: nil)
+        try await checkSegments512LongPrompts(layout: .tail)
+    }
+
+    private func checkSegments512LongPrompts(layout: SegmentLayout?) async throws {
+        let e = try await engine512(layout: layout)
         let ps = Self.longParagraphs
         let maxTokens = 80
         var cases: [Case] = []
@@ -324,7 +336,7 @@ final class EngineKVTests: XCTestCase {
         let reusedCases = cases.filter { $0.run.stats.reusedTokens > 0 }.count
         let decoded = cases.reduce(0) { $0 + $1.run.stats.promptTokensDecoded }
         let secondsOn = cases.reduce(0) { $0 + $1.seconds }
-        print("G1-512-segments: identical \(identical)/\(cases.count), prompt tokens min \(sizes.first!) "
+        print("G1-512-segments (\(layout.map { "\($0)" } ?? "default")): identical \(identical)/\(cases.count), prompt tokens min \(sizes.first!) "
               + "median \(sizes[sizes.count / 2]) max \(sizes.last!), reused \(reused) tokens in \(reusedCases) cases, "
               + "decoded segments \(decoded) / no reuse \(decodedOff), "
               + String(format: "time segments %.1f s / no reuse %.1f s", secondsOn, secondsOff))

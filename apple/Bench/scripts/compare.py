@@ -7,8 +7,8 @@
   compare.py track1b BASE.json NEW.json REF.json [R1BASE.json [R2BASE.json]]
                                              トラック 1b の判定（BASE = base3、REF = 改訂前の最終値 final-c、
                                              R1BASE = R1 の基準 base3-r1。省略時は BASE。R2BASE = R2 の基準。省略時は R1BASE）:
-                                             目標 R1/E1/E3、改訂目標のガード、文書途中の編集（REF 比 ≤ 1.05）、各ガードと G2。
-                                             R2 は目標・ガードではなく参考（metrics の R2_*）
+                                             目標 R1/R2/E1/E3、改訂目標のガード、文書途中の編集（REF 比 ≤ 1.15）、各ガードと G2。
+                                             R2（≤ 0.45）は R2BASE に対する比
   compare.py r2 BASE.json NEW.json [NEW2.json ...]
                                              R2（文書途中の段落の繰り返し編集）の中央値と基準に対する比、系列ごとの値
 
@@ -33,8 +33,9 @@ TARGETS = {  # 基準値に対する比の上限（README）
     "E4_edit_ttft": 0.30,
 }
 
-TARGETS_1B = {  # トラック 1b（base3 に対する比の上限）
+TARGETS_1B = {  # トラック 1b（base3 に対する比の上限。R1 は R1BASE、R2 は R2BASE に対する比）
     "R1_reedit_ttft": 0.40,
+    "R2_mid_reedit_ttft": 0.45,  # 2026-12-10 ユーザーが追加
     "E1_prompt_tokens_per_doc": 0.55,
     "E3_ttft_median_k4": 0.55,
 }
@@ -45,7 +46,9 @@ REVISED = {  # 改訂目標（トラック 1b ではガード）
     "E3_ttft_median_k4": 0.65,
 }
 
-MID_EDIT_VS_REF = 1.05  # 1 回目の文書途中の編集の TTFT（改訂前の最終値 final-c に対する比の上限）
+# 1 回目の文書途中の編集の TTFT（改訂前の最終値 final-c に対する比の上限）。2026-12-10 にユーザーの判断で 1.05 → 1.15
+# （区切り方 `structure` を既定にしたため。base3 に対する「悪化しない」ガード（≤ 1/0.97）もこれに置き換える）
+MID_EDIT_VS_REF = 1.15
 
 
 def load(path):
@@ -317,7 +320,11 @@ def cmd_track1b(base_path, new_path, ref_path, r1_base_path=None, r2_base_path=N
     for k, t in REVISED.items():
         if k in rows:
             c["guards"]["revised_" + k] = {"ratio": rows[k]["ratio"], "max": t, "ok": rows[k]["ratio"] <= t}
-    # 文書途中の編集: base3 比のガード（≤ 1/0.97）は compare() のもの。トラック 1b ではさらに改訂前の最終値（REF）比 ≤ 1.05
+    # 文書途中の編集: トラック 1b では改訂前の最終値（REF）比 ≤ MID_EDIT_VS_REF。compare() の base3 比のガード（≤ 1/0.97）は
+    # これに置き換え、参考値として info に残す
+    g = c["guards"].pop("mid_edit_ttft", None)
+    if g:
+        c["info"]["mid_edit_ttft_vs_base3"] = g["ratio"]
     sr, sn = summary(load(ref_path)), summary(load(new_path))
     for k in ("mid_edit_ttft", "mid_edit_first_ttft"):
         if k in sr and k in sn:

@@ -234,10 +234,11 @@ public actor LlamaEngine {
     /// 編集して再送したときに再利用できる部分が増えるが、プロンプトの decode が細かい呼び出しに分かれる。
     public static let defaultSegmentBlock = 128
 
-    /// `segments` のブロックの区切り方の既定値。`structure` は文書翻訳の decode 量を最も減らすが、CPU（3 スレッド）では
-    /// 再利用できない段落（文書途中の編集）が 1 ブロックあたり約 40 ms 遅くなり（+10〜14%）、ガードを満たさないため `tail`
-    /// （docs/benchmarks/engine.md「トラック 1b」）。
-    public static let defaultSegmentLayout: SegmentLayout = .tail
+    /// `segments` のブロックの区切り方の既定値。`structure` は文書翻訳の decode 量を最も減らし、文書途中の段落を続けて編集したとき
+    /// （2 回目以降）も history の区間を再利用する。その代わり CPU（3 スレッド）では、再利用できない 1 回目の文書途中の編集が
+    /// 1 ブロックあたり約 40 ms 遅くなる（+10〜14%）。ユーザーの判断でこのガードを緩め（≤ 1.15 × final-c）、`structure` を既定にした
+    /// （`tail` は選べる。docs/benchmarks/engine.md「トラック 1b」）。
+    public static let defaultSegmentLayout: SegmentLayout = .structure
 
     /// `threads` を省略したときのスレッド数（1〜8 に丸める前）。Apple では性能コアの数（取れなければ論理コア数 − 1）、
     /// それ以外では論理コア数 − 1。
