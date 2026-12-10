@@ -131,6 +131,7 @@ public enum PDFTextReflow {
         let present = lines.compactMap { $0 }
         guard !present.isEmpty else { return "" }
         let capacity = lineCapacity(present.map(\.width))
+        let vocabulary = Vocabulary(lines: present.map(\.text))
 
         var paragraphs: [String] = []
         var current = ""
@@ -141,7 +142,7 @@ public enum PDFTextReflow {
         }
         for (i, l) in lines.enumerated() {
             guard let line = l else { flush(); continue }
-            current = current.isEmpty ? line.text : join(current, line.text)
+            current = current.isEmpty ? line.text : join(current, line.text, vocabulary: vocabulary)
             guard i + 1 < lines.count, let next = lines[i + 1] else { flush(); continue }
             let after = i + 2 < lines.count ? lines[i + 2] : nil
             if endsParagraph(line, next: next, after: after, capacity: capacity) { flush() }
@@ -245,14 +246,65 @@ public enum PDFTextReflow {
         return w
     }
 
-    /// 2 行をつなぐ。英語は空白でつなぎ、行末のハイフネーションは外す。日本語・中国語は空白を入れない。
-    static func join(_ a: String, _ b: String) -> String {
+    /// 2 行をつなぐ。英語は空白でつなぎ、日本語・中国語は空白を入れない。
+    /// 行末のハイフンは、単語を途中で折り返すために入れたもの（"transla-" + "tion"）なら外し、
+    /// 複合語のハイフン（"well-" + "known"）なら残す。どちらかは文書の中のほかの箇所から判断する。
+    static func join(_ a: String, _ b: String, vocabulary: Vocabulary = Vocabulary(lines: [])) -> String {
         guard let last = a.last, let first = b.first else { return a + b }
-        if last == "-", a.count >= 2, a[a.index(before: a.index(before: a.endIndex))].isLetter, first.isLowercase {
-            return String(a.dropLast()) + b
+        if endsWithWordHyphen(a) {
+            // 改行のために入った文字（ソフトハイフン・U+2010）は常に外す
+            if last != "-" { return String(a.dropLast()) + b }
+            if first.isLowercase, !vocabulary.keepsHyphen(head: trailingLetters(String(a.dropLast())),
+                                                          tail: leadingLetters(b)) {
+                return String(a.dropLast()) + b
+            }
+            return a + b
         }
         if isCJK(last) || isCJK(first) { return a + b }
         return a + " " + b
+    }
+
+    static func trailingLetters(_ s: String) -> String {
+        String(s.reversed().prefix(while: { $0.isLetter }).reversed())
+    }
+
+    static func leadingLetters(_ s: String) -> String {
+        String(s.prefix(while: { $0.isLetter }))
+    }
+
+    /// 文書に出てくる語（行末・行頭で分かれた語は除く）。行末のハイフンを残すかの判断に使う
+    struct Vocabulary {
+        var words: Set<String> = []      // ハイフンを含まない語
+        var hyphenated: Set<String> = [] // 複合語の隣り合う 2 語（"well-known" → "well-known"、"state-of-the-art" → "state-of" …）
+
+        init(lines: [String]) {
+            for (i, line) in lines.enumerated() {
+                var tokens = line.split(separator: " ").map(String.init)
+                if endsWithWordHyphen(line), !tokens.isEmpty { tokens.removeLast() }
+                if i > 0, endsWithWordHyphen(lines[i - 1]), !tokens.isEmpty { tokens.removeFirst() }
+                for t in tokens {
+                    let parts = t.lowercased().split(separator: "-", omittingEmptySubsequences: false)
+                        .map { String($0.filter { $0.isLetter }) }
+                    if parts.count == 1 {
+                        if !parts[0].isEmpty { words.insert(parts[0]) }
+                        continue
+                    }
+                    for (x, y) in zip(parts, parts.dropFirst()) where !x.isEmpty && !y.isEmpty {
+                        hyphenated.insert(x + "-" + y)
+                    }
+                }
+            }
+        }
+
+        /// 行末で "head-" と "tail" に分かれた語のハイフンを残すか
+        func keepsHyphen(head: String, tail: String) -> Bool {
+            let h = head.lowercased(), t = tail.lowercased()
+            guard !h.isEmpty, !t.isEmpty else { return false }
+            if words.contains(h + t) { return false }          // ハイフンなしの形がほかにある
+            // ハイフン付きの形がほかにあれば複合語。手がかりが無ければ外す（自動ハイフネーションの方が多い。
+            // 「両方の語が単独でも出てくれば残す」規則も試したが、計測では差が無かったので採らなかった）
+            return hyphenated.contains(h + "-" + t)
+        }
     }
 
     static func isCJK(_ c: Character) -> Bool {
