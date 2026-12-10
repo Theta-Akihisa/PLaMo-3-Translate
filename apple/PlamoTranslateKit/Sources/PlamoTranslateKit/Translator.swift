@@ -57,7 +57,10 @@ public final class Translator: ObservableObject {
     ///   `CancellationError` を投げる（呼び出し元タスクのキャンセルでも同様）。
     /// - 新しいエンジンを作る前に、旧エンジンの生成を中止して停止を待ち、メモリを解放する
     ///   （2 つのモデルが同時にメモリに載ることはない）。
-    public func load(model: ModelSpec, quant: String? = nil, contextLength: Int = 8192) async throws {
+    /// - `promptCache` / `microBatch` はそのまま `LlamaEngine` に渡す（既定値もエンジンと同じ）。
+    public func load(model: ModelSpec, quant: String? = nil, contextLength: Int = 8192,
+                     promptCache: PromptCacheReuse = LlamaEngine.defaultPromptCache,
+                     microBatch: Int = LlamaEngine.defaultMicroBatch) async throws {
         let file = model.file(quant: quant)
         guard store.isInstalled(file) else {
             throw TranslatorError.modelNotInstalled("\(model.label) \(file.quant)")
@@ -72,7 +75,8 @@ public final class Translator: ObservableObject {
         let work: Task<Void, Error> = Task { @MainActor in
             _ = await previous?.value
             try await self.performLoad(generation: generation, modelID: modelID, quant: resolvedQuant,
-                                       url: url, contextLength: contextLength)
+                                       url: url, contextLength: contextLength,
+                                       promptCache: promptCache, microBatch: microBatch)
         }
         lifecycle = Task { _ = await work.result }
         try await withTaskCancellationHandler {
@@ -86,7 +90,8 @@ public final class Translator: ObservableObject {
         generation == loadGeneration && !Task.isCancelled
     }
 
-    private func performLoad(generation: Int, modelID: String, quant: String, url: URL, contextLength: Int) async throws {
+    private func performLoad(generation: Int, modelID: String, quant: String, url: URL, contextLength: Int,
+                             promptCache: PromptCacheReuse, microBatch: Int) async throws {
         do {
             guard isCurrentLoad(generation) else { throw CancellationError() }
             // 旧エンジンの生成を止め、停止を待ってから解放する
@@ -98,7 +103,8 @@ public final class Translator: ObservableObject {
             }
             guard isCurrentLoad(generation) else { throw CancellationError() }
             let e = try await Task.detached(priority: .userInitiated) {
-                try LlamaEngine(modelURL: url, contextLength: contextLength)
+                try LlamaEngine(modelURL: url, contextLength: contextLength,
+                                promptCache: promptCache, microBatch: microBatch)
             }.value
             // 読み込み中に別の load / unload が始まっていたら（またはキャンセルされたら）、この結果は捨てる
             guard isCurrentLoad(generation) else {
