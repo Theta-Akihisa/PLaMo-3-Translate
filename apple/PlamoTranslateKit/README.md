@@ -123,8 +123,9 @@ public struct SegmentAlignment: Sendable, Equatable, Hashable {
 
 `translateDocument` の history は Core の `HistoryWindow.document(limit: historyLimit)` です。1 件から追記のみで
 `historyLimit` 件まで伸ばし、超えたら直近 1 件に一度に縮めます（例: 3 なら 0, 1, 2, 3, 1, 2, 3, …件）。
-伸びている間は前の段落のプロンプトが次のプロンプトの先頭にそのまま残るので、エンジンの KV キャッシュ再利用が効きます
-（毎回いちばん古い 1 件を落とす引き窓だと、ヘッダの直後でプロンプトが食い違います）。history は `historyLimit` 件を
+伸びている間は前の段落のプロンプトが次のプロンプトの先頭にそのまま残るので、エンジンが KV キャッシュを再利用できます
+（下記。毎回いちばん古い 1 件を落とす引き窓だと、ヘッダの直後でプロンプトが食い違います）。平均の history 件数も
+3 件から 2 件に減るので、再利用が無くても decode する量が減ります。history は `historyLimit` 件を
 超えません（増やすと生成が遅くなり、文書途中の編集の再翻訳も遅くなるため）。収まらないときも、まず 1 件まで一度に
 縮め（`fitHistory(trimTo:)`）、それでも収まらなければ history なしにします。従来の「直前 `historyLimit` 件」は
 `HistoryWindow.sliding(limit:)` です。
@@ -135,10 +136,13 @@ public struct SegmentAlignment: Sendable, Equatable, Hashable {
 残りだけを decode します。同じ段落の末尾だけを編集して再送した場合や、`translateDocument` の次の段落で効きます。
 方式は `PromptCacheReuse`（`LlamaEngine(..., promptCache:)`、既定 `.aligned`）:
 
-- `.aligned`（既定）: 一致する部分のうち、プロンプトとして `n_ubatch`（既定 128、`microBatch:`）単位の完全なブロックで
+- `.aligned`（既定）: 一致する部分のうち、プロンプトとして `n_ubatch`（既定 512、`microBatch:`）単位の完全なブロックで
   計算済みのものだけを再利用し、続きもブロック境界から decode します。プロンプトをどう分けて計算するかが全体 decode と
   同じになるので、**出力は再利用しない場合とビット単位で同じ**です（同じ端末・同じ設定なら）。生成したトークン
   （前の段落の訳文）は 1 トークンずつ計算したもので分け方が違うため再利用せず、プロンプトとして計算し直します。
+  既定の 512 では再利用はプロンプトが 512 トークンを超える場合に限られます。`microBatch: 128` にすると末尾を編集した
+  段落の再送などで再利用が効きますが（CPU の計測で TTFT が約 1/4）、プロンプトの decode が遅くなり、再利用の無い
+  リクエストが遅くなります（`docs/benchmarks/engine.md`）。
 - `.prefix`: 一致する部分（生成トークンを含む）をすべて再利用します。decode 量は最小ですが、計算の分け方が変わるため
   浮動小数点の丸めが変わり、greedy でも出力が食い違うことがあります（計測では 4 割近くの段落で変わり、訳の質が
   崩れた例もあったため既定にしていません。`docs/benchmarks/engine.md`）。

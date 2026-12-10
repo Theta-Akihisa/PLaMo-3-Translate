@@ -130,9 +130,10 @@ public actor LlamaEngine {
 
     private static func ensureBackend() { _ = backendInitialized }
 
-    /// `n_ubatch` の既定値。`aligned` はこの単位でしか KV を再利用できないので、512 より小さくしている
-    /// （プロンプト全体の decode は少し遅くなりうるが、再利用できる量が増える。docs/benchmarks/engine.md）。
-    public static let defaultMicroBatch = 128
+    /// `n_ubatch` の既定値（llama.cpp の既定と同じ 512）。`aligned` はこの単位でしか KV を再利用できないので、
+    /// 小さくすると再利用は増えるが（128 で、末尾を編集した段落の再送の TTFT が約 1/4）、プロンプトの decode が遅くなり、
+    /// 再利用の無いリクエスト（文書途中の編集など）が遅くなる。計測は docs/benchmarks/engine.md。
+    public static let defaultMicroBatch = 512
 
     /// - Parameters:
     ///   - promptCache: 直前のリクエストの KV キャッシュの再利用方式（`PromptCacheReuse`）。
