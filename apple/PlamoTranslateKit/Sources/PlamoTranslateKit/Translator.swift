@@ -1,4 +1,4 @@
-#if canImport(llama)
+#if canImport(llama) && canImport(Combine)
 import Foundation
 import PlamoTranslateCore
 

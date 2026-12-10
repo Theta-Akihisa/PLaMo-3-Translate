@@ -37,6 +37,22 @@ public enum CompletionEvent: Sendable {
     case finished(FinishReason)
 }
 
+/// `LlamaEngine` の累積カウンタ（計測・テスト用。加算のみで、推論の挙動には影響しない）。
+public struct EngineStats: Sendable, Equatable {
+    /// `run` を開始したリクエスト数（プロンプトのトークナイズまで進んだもの）
+    public var requests = 0
+    /// トークナイズしたプロンプトのトークン数の合計（BOS を含む）
+    public var promptTokens = 0
+    /// `llama_decode` に渡したプロンプトトークン数の合計
+    public var promptTokensDecoded = 0
+    /// 前回までの KV キャッシュから再利用したプロンプトトークン数の合計
+    public var reusedTokens = 0
+    /// サンプリングした（EOG 以外の）生成トークン数の合計
+    public var generatedTokens = 0
+
+    public init() {}
+}
+
 /// 実行中の生成タスクの登録簿（nonisolated な `completeEvents` から使うのでロックで保護する）。
 private final class GenerationRegistry: @unchecked Sendable {
     private let lock = NSLock()
@@ -81,6 +97,8 @@ public actor LlamaEngine {
     private var released = false
     private nonisolated let registry = GenerationRegistry()
     public nonisolated let contextLength: Int
+    /// 累積カウンタ（`stats` で読む）
+    private var counters = EngineStats()
 
     /// static let は遅延・スレッドセーフに 1 回だけ評価される。
     private static let backendInitialized: Void = { llama_backend_init() }()
@@ -176,6 +194,12 @@ public actor LlamaEngine {
 
     // MARK: - Public API
 
+    /// 累積カウンタ（計測・テスト用）。
+    public var stats: EngineStats { counters }
+
+    /// 累積カウンタを 0 に戻す。
+    public func resetStats() { counters = EngineStats() }
+
     /// テキストのトークン数（推論時と同じく BOS を含む）。プロンプトがコンテキストに収まるかの判定に使う。
     public func tokenCount(of text: String) throws -> Int {
         guard !released else { throw CancellationError() }
@@ -237,6 +261,8 @@ public actor LlamaEngine {
         guard !released else { throw CancellationError() }
         try Task.checkCancellation()
         var tokens = try tokenize(prompt)
+        counters.requests += 1
+        counters.promptTokens += tokens.count
         let nCtx = Int(llama_n_ctx(ctx))
         guard tokens.count + 1 < nCtx else {
             throw LlamaEngineError.promptTooLong(promptTokens: tokens.count, contextLength: nCtx)
@@ -260,6 +286,7 @@ public actor LlamaEngine {
                 return llama_decode(ctx, batch)
             }
             if rc != 0 { throw LlamaEngineError.decodeFailed(rc) }
+            counters.promptTokensDecoded += end - decoded
             decoded = end
         }
 
@@ -272,6 +299,7 @@ public actor LlamaEngine {
             let token = llama_sampler_sample(sampler, ctx, -1)
             if llama_vocab_is_eog(vocab, token) { reason = .stop; break }
             generated += 1
+            counters.generatedTokens += 1
             let text = decoder.feed(piece(token))
             if !text.isEmpty { emit(.text(text)) }
             if decoder.isStopped { emit(.finished(.stop)); return }

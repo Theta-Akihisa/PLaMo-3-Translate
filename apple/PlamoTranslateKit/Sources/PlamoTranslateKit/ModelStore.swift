@@ -1,4 +1,4 @@
-#if canImport(llama)
+#if canImport(llama) && canImport(CryptoKit)
 import Foundation
 import CryptoKit
 import PlamoTranslateCore
