@@ -12,7 +12,55 @@ public enum PDFTextReflow {
     /// その前に、ページの上端・下端に繰り返し現れる行（柱・ページ番号）を取り除く。
     public static func paragraphs(fromPages pages: [String]) -> String {
         let cleaned = removePageFurniture(pages.map(lines(of:)))
-        return paragraphs(fromLines: cleaned.flatMap { $0 })
+        // ページ下部の脚注は、次のページに続く段落の途中に割り込む。本文から外し、続く段落の後ろに置く
+        var body: [String] = []
+        var notes: [(anchor: Int, lines: [String])] = []
+        var pendingNote: [String]?
+        var pageStarts = Set<Int>()
+        for (p, page) in cleaned.enumerated() {
+            var page = page
+            if let note = pendingNote, let first = page.firstIndex(where: { !isBlank($0) }) {
+                notes.append((anchor: body.count + first, lines: note))
+                pendingNote = nil
+            }
+            if p + 1 < cleaned.count, let k = footnoteStart(page, nextPage: cleaned[p + 1]) {
+                pendingNote = Array(page[k...])
+                page = Array(page[..<k])
+            }
+            if p > 0, let first = page.firstIndex(where: { !isBlank($0) }) { pageStarts.insert(body.count + first) }
+            body += page
+        }
+        if let note = pendingNote { notes.append((anchor: body.count, lines: note)) }
+
+        let all = body + notes.flatMap(\.lines)
+        let context = Context(lines: all)
+        var paragraphs = reflow(body, context, pageStarts: pageStarts)
+        // 脚注は、つながった段落（anchor の行を含む段落）の直後に入れる。後ろから入れて位置をずらさない
+        for note in notes.reversed() {
+            let at = paragraphs.firstIndex(where: { $0.lastLine >= note.anchor }).map { $0 + 1 } ?? paragraphs.count
+            paragraphs.insert(contentsOf: reflow(note.lines, context), at: at)
+        }
+        return paragraphs.map(\.text).joined(separator: "\n\n")
+    }
+
+    /// 脚注の始まり："1 ..." "* ..." "† ..." "¹ ..." "※ ..." "注1 ..."
+    static func isFootnoteStart(_ s: String) -> Bool {
+        s.range(of: #"^([*†‡§※]\s*\S|[¹²³⁴⁵⁶⁷⁸⁹⁰]+\s*\S|\d{1,2}\s+\S|注\s?\d*[\s:：])"#, options: .regularExpression) != nil
+    }
+
+    /// ページ下部の脚注の最初の行の位置。次のページが小文字（段落の続き）で始まり、
+    /// ページの最後の数行に「文の途中で終わる行」の直後から始まる脚注の記号がある場合だけ脚注とみなす。
+    static func footnoteStart(_ page: [String], nextPage: [String]) -> Int? {
+        guard let next = nextPage.first(where: { !isBlank($0) }),
+              next.trimmingCharacters(in: .whitespaces).first?.isLowercase == true else { return nil }
+        let idx = page.indices.filter { !isBlank(page[$0]) }
+        guard idx.count >= 2 else { return nil }
+        for (k, i) in idx.enumerated().suffix(6) where k > 0 {
+            let line = page[i].trimmingCharacters(in: .whitespaces)
+            let prev = page[idx[k - 1]].trimmingCharacters(in: .whitespaces)
+            if isFootnoteStart(line), !endsSentence(prev) { return i }
+        }
+        return nil
     }
 
     /// 1 ページ分（または改行区切りの任意のテキスト）を段落に組み直す。
@@ -119,7 +167,20 @@ public enum PDFTextReflow {
         var width: Double       // 推定の行幅（em）
     }
 
-    static func paragraphs(fromLines raw: [String]) -> String {
+    /// 文書全体から求める、行の連結の判断材料
+    struct Context {
+        var capacity: Double
+        var vocabulary: Vocabulary
+
+        init(lines raw: [String]) {
+            let texts = raw.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            capacity = texts.isEmpty ? 0 : lineCapacity(texts.map(width))
+            vocabulary = Vocabulary(lines: texts)
+        }
+    }
+
+    /// 行を段落にまとめる。`lastLine` は段落の最後の行の位置（`raw` の添字）
+    static func reflow(_ raw: [String], _ context: Context, pageStarts: Set<Int> = []) -> [(text: String, lastLine: Int)] {
         // nil = 空行（段落の区切り）
         let lines: [Line?] = raw.map { r in
             let t = r.trimmingCharacters(in: .whitespaces)
@@ -128,27 +189,23 @@ public enum PDFTextReflow {
             let indented = r.drop(while: { $0 == " " || $0 == "\t" }).first == "\u{3000}"
             return Line(text: t, indented: indented, width: width(t))
         }
-        let present = lines.compactMap { $0 }
-        guard !present.isEmpty else { return "" }
-        let capacity = lineCapacity(present.map(\.width))
-        let vocabulary = Vocabulary(lines: present.map(\.text))
-
-        var paragraphs: [String] = []
+        var paragraphs: [(text: String, lastLine: Int)] = []
         var current = ""
-        func flush() {
+        func flush(_ i: Int) {
             let p = current.trimmingCharacters(in: .whitespaces)
-            if !p.isEmpty { paragraphs.append(p) }
+            if !p.isEmpty { paragraphs.append((p, i)) }
             current = ""
         }
         for (i, l) in lines.enumerated() {
-            guard let line = l else { flush(); continue }
-            current = current.isEmpty ? line.text : join(current, line.text, vocabulary: vocabulary)
-            guard i + 1 < lines.count, let next = lines[i + 1] else { flush(); continue }
+            guard let line = l else { flush(i); continue }
+            current = current.isEmpty ? line.text : join(current, line.text, vocabulary: context.vocabulary)
+            guard i + 1 < lines.count, let next = lines[i + 1] else { flush(i); continue }
             let after = i + 2 < lines.count ? lines[i + 2] : nil
-            if endsParagraph(line, next: next, after: after, capacity: capacity) { flush() }
+            if endsParagraph(line, next: next, after: after, capacity: context.capacity,
+                             nextOnNewPage: pageStarts.contains(i + 1)) { flush(i) }
         }
-        flush()
-        return paragraphs.joined(separator: "\n\n")
+        flush(lines.count)
+        return paragraphs
     }
 
     /// 本文の 1 行に入る幅の目安：行幅の 80 パーセンタイル（短い最終行・見出しを除いた本文の行の幅に近い）
@@ -169,7 +226,8 @@ public enum PDFTextReflow {
     }
 
     /// 行末で段落が終わるか（`line` の次に `next`、さらに `after` が続く）
-    static func endsParagraph(_ line: Line, next: Line, after: Line?, capacity: Double) -> Bool {
+    static func endsParagraph(_ line: Line, next: Line, after: Line?, capacity: Double,
+                              nextOnNewPage: Bool = false) -> Bool {
         // 全角空白の字下げは日本語の段落の始まり
         if next.indented { return true }
         if let b = next.text.first, "•●◦▪■".contains(b) { return true }
@@ -178,6 +236,8 @@ public enum PDFTextReflow {
         if nextWordFits(line, next, capacity: capacity) { return true }
         // ここから先は行が右端まで埋まっている（段落の途中か、最終行がちょうど埋まった）
         guard endsSentence(line.text) else { return false }
+        // ページの最後の行が文で終わり、次のページが小文字以外で始まる → ページの区切りで段落も終わることが多い
+        if nextOnNewPage, let first = next.text.first, !first.isLowercase { return true }
         // 文で終わる行の次に、箇条書きの記号・図表の番号・独立した短い行（見出し）が来たら区切る
         if isListItem(next.text) || isCaption(next.text) { return true }
         if isStandaloneShortLine(next, after: after, capacity: capacity) { return true }
