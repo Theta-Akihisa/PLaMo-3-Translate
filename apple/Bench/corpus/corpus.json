@@ -1,0 +1,71 @@
+{
+  "documents": [
+    {
+      "id": "doc1-tech",
+      "source": "doc1-tech.src.txt",
+      "reference": "doc1-tech.ref.txt",
+      "sourceLang": "en",
+      "targetLang": "ja"
+    },
+    {
+      "id": "doc2-news",
+      "source": "doc2-news.src.txt",
+      "reference": "doc2-news.ref.txt",
+      "sourceLang": "ja",
+      "targetLang": "en"
+    },
+    {
+      "id": "doc3-lists",
+      "source": "doc3-lists.src.txt",
+      "reference": "doc3-lists.ref.txt",
+      "sourceLang": "en",
+      "targetLang": "ja"
+    },
+    {
+      "id": "doc4-glossary",
+      "source": "doc4-glossary.src.txt",
+      "reference": "doc4-glossary.ref.txt",
+      "sourceLang": "en",
+      "targetLang": "ja",
+      "context": "家庭用コーヒーグラインダーの取扱説明書。読者は一般の利用者。",
+      "glossary": [
+        {
+          "source": "burr",
+          "target": "臼刃"
+        },
+        {
+          "source": "burrs",
+          "target": "臼刃"
+        },
+        {
+          "source": "dose",
+          "target": "粉量"
+        },
+        {
+          "source": "hopper",
+          "target": "ホッパー"
+        },
+        {
+          "source": "adjustment ring",
+          "target": "調整リング"
+        }
+      ]
+    }
+  ],
+  "midEdit": {
+    "document": "doc1-tech",
+    "find": "Repeating a batch therefore never duplicates data.",
+    "replace": "Repeating a batch therefore never creates duplicate records, even after several retries."
+  },
+  "cold": {
+    "sourceLang": "en",
+    "targetLang": "ja",
+    "text": "The library opens at nine on weekdays and at ten on weekends. Books borrowed before the holiday can be returned at any branch until the end of the month, and late fees will not be charged during the renovation."
+  },
+  "edit": {
+    "sourceLang": "en",
+    "targetLang": "ja",
+    "original": "Our team spent the last quarter rebuilding the way the mobile app stores drafts. Previously, a draft lived only in memory until the user pressed the save button, which meant that a crash, a low-memory warning or a forced update could silently discard several minutes of writing. The new design writes every change to a small journal file on disk within half a second of the last keystroke. When the app starts, it reads the journal, rebuilds any draft that was not saved, and shows a banner that lets the user restore or discard it. We were worried that frequent writes would drain the battery, so we measured power use on six older phones over a full working day. The difference was below the noise of our measurements, mainly because each journal entry is only a few hundred bytes and the operating system already batches small writes. To keep the journal format future-proof, every entry starts with a version byte and a checksum, and the reader skips entries it does not understand instead of failing. Older builds of the app therefore keep working after a newer build has written the journal, which matters because many of our users postpone updates for weeks. We also had to handle tablets where two windows edit the same draft: each window writes to its own journal, and the newer entry wins when the draft is rebuilt. The journal is encrypted with the same key as the rest of the local data, and it is deleted as soon as the draft is saved to the server. We also added a limit of fifty journal files per account, so that an account with many abandoned drafts cannot fill the device. In the beta, the number of support requests about lost drafts fell from about forty a week to three.",
+    "edited": "Our team spent the last quarter rebuilding the way the mobile app stores drafts. Previously, a draft lived only in memory until the user pressed the save button, which meant that a crash, a low-memory warning or a forced update could silently discard several minutes of writing. The new design writes every change to a small journal file on disk within half a second of the last keystroke. When the app starts, it reads the journal, rebuilds any draft that was not saved, and shows a banner that lets the user restore or discard it. We were worried that frequent writes would drain the battery, so we measured power use on six older phones over a full working day. The difference was below the noise of our measurements, mainly because each journal entry is only a few hundred bytes and the operating system already batches small writes. To keep the journal format future-proof, every entry starts with a version byte and a checksum, and the reader skips entries it does not understand instead of failing. Older builds of the app therefore keep working after a newer build has written the journal, which matters because many of our users postpone updates for weeks. We also had to handle tablets where two windows edit the same draft: each window writes to its own journal, and the newer entry wins when the draft is rebuilt. The journal is encrypted with the same key as the rest of the local data, and it is deleted as soon as the draft is saved to the server. We also added a limit of fifty journal files per account, so that an account with many abandoned drafts cannot fill the device. During the eight-week beta, weekly support requests about lost drafts dropped from roughly forty to just three."
+  }
+}
