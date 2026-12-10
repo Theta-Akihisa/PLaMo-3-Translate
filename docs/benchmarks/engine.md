@@ -35,6 +35,9 @@
   コールバックは実行中のリクエストのトークンを見る。コールバックには、エンジンが強参照で持つ小さな final class への
   `Unmanaged` の非保持ポインタだけを渡す（キャプチャなし、循環参照なし）。中断された `llama_decode` は 2 を返し、
   そのときは `CancellationError` を投げて、従来どおり KV を全消去する（`kvConsistent = false` → `clearKV`）。
+  止めるのはプロンプトの decode 中だけ。生成は 1 トークン（約 50 ms）ずつなので従来どおりトークンの合間でキャンセルを検知し、
+  KV を残して次のリクエストで再利用できるようにした（生成中も止めると、生成途中のキャンセルのたびに KV を捨てることになり、
+  結合テスト 7 が再利用 0 で失敗した）。
   Kit は Swift 5 モードで警告 0、`-strict-concurrency=complete` でも警告 0。
 - **`Translator.load(model:quant:contextLength:promptCache:microBatch:)`**: エンジンの `promptCache` / `microBatch` をアプリから選べるようにした
   （既定値はエンジンと同じ `LlamaEngine.defaultPromptCache`（`.aligned`）／ `defaultMicroBatch`（512）。UI は変えていない）。

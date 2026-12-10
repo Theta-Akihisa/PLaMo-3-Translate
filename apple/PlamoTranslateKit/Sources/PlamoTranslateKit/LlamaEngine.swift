@@ -418,8 +418,6 @@ public actor LlamaEngine {
                      emit: @Sendable (CompletionEvent) -> Void) throws {
         guard !released else { throw CancellationError() }
         try Task.checkCancellation()
-        abortState.begin(cancel)
-        defer { abortState.end() }
         var tokens = try tokenize(prompt)
         counters.requests += 1
         counters.promptTokens += tokens.count
@@ -448,6 +446,10 @@ public actor LlamaEngine {
 
         let nBatch = Int(llama_n_batch(ctx))
         var decoded = reused
+        // プロンプトの decode 中だけ、キャンセルで llama_decode を途中で止めさせる（止めたら KV は全消去）。
+        // 生成は 1 トークンずつで短いので、従来どおりトークンの合間で止める（KV は kvTokens と一致したまま残り、再利用できる）
+        abortState.begin(cancel)
+        defer { abortState.end() }
         // プロンプトを n_batch ごとに分割して投入（最後のチャンクの末尾 logits を使う）
         while decoded < tokens.count {
             try Task.checkCancellation()
@@ -468,6 +470,8 @@ public actor LlamaEngine {
             counters.promptTokensDecoded += end - decoded
             decoded = end
         }
+
+        abortState.end()
 
         var decoder = StopSequenceDecoder(stop: stop)
         var generated = 0
