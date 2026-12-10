@@ -74,11 +74,24 @@
 | LinuxTests ビルド | エラー 0 | エラー 0、警告 0（strict-concurrency=complete でも 0） |
 | `LiveTranslationTests`・`ScrollSyncTests` | 開発用パッケージで 100% 成功 | 35/35（＋ずれの検査 1 件 = 36/36）、スキップ 0 |
 | Apple 専用ファイルの `swiftc -parse` | エラー 0 | 33/33 ファイルでエラー 0 |
-| `LlamaEngine.swift` が Linux でビルド | ビルドできる | 単体の型検査はエラー 0。パッケージとしては `ModelStore.swift` の CryptoKit で止まる（トラック 1 のガード待ち） |
+| `LlamaEngine.swift` が Linux でビルド | ビルドできる | 統合後（`241f6e8`）は `PlamoTranslateKit` ターゲットがエラー 0・警告 0 でビルド（下の「統合後の最終確認」） |
 | 手を入れた Apple 専用ファイル | parse が通る、変更は `#if` か検証済み API に限る | このトラックでは App / Kit のファイルを 1 つも変更していない |
 
 テスト件数の内訳（LinuxTests）: `TranslationRoutingTests` 4、`TranslationMemoTests` 4、`StickySourceLanguageTests` 1、`LiveOutputPolicyTests` 3、`TailSpliceTests` 2、
 `TextUnitsTests` 4、`AlignmentAdjustTests` 3、`AlignmentUnitsTests` 6、`ScrollMappingTests` 4、`TextTailEditTests` 4、`StubSyncTests` 1。
+
+## 統合後の最終確認（トラック 1・3 を取り込んだ `241f6e8`）
+
+`PLAMO_LLAMA_PREFIX`・`PLAMO_MODEL` を指定して `linux-check.sh` を実行:
+
+`linux-check PASS | core errors=0 warnings=0 tests 114/114 (skipped 0) | app-helpers errors=0 warnings=0 tests 36/36 (skipped 0) | parse 33/33 | kit-engine OK(warnings=0)`
+
+- Core 114 件 = 既存 55＋`PDFTextReflowTests` 45（目標 25 以上）＋`HistoryWindowTests` 14（目標 8 以上）。
+- エンジンの KV 再利用テスト（`apple/Bench` の `EngineKVTests`、実モデル 0.8B Q4_K_M）: 10/10 成功（目標 5 件以上）。
+- トラック 1 の `#if canImport(llama) && canImport(Combine)`（Translator）・`&& canImport(CryptoKit)`（ModelStore）で kit-engine が通るようになった。
+- `FileTextLoader.normalizeLineEndings` はトラック 3 でも変更なし（ずれの検査も成功）。
+
+トラック 2 の目標はすべて達成。
 
 ## Apple 専用で、Linux では確かめていないもの
 
