@@ -56,6 +56,13 @@ public enum PFML3 {
         if !isValidLangCode(v) { throw PFML3Error.invalidLanguage(field: name, value: v) }
     }
 
+    /// すべてのプロンプトの先頭
+    private static let datasetHeader = "<|plamo:tag|>dataset<|plamo:msg|>translation"
+    private static let contextTag = "<|plamo:tag|>context"
+    /// 文脈がある（`context` が空白だけでない）プロンプトの先頭。`buildPrompt` の出力は、文脈があるときだけこれで始まる。
+    /// 推論側（`LlamaEngine` の `segments`）は、これで始まるプロンプトの最初の区間を「ヘッダ＋文脈」として扱う
+    public static let contextPrefix = datasetHeader + contextTag
+
     public static func buildPrompt(_ r: TranslationRequest) throws -> String {
         try checkText(r.text, "原文")
         try checkLang(r.targetLang, "翻訳先言語")
@@ -64,11 +71,11 @@ public enum PFML3 {
         let sourceLang = r.sourceLang.map(normalizeLang)
         if r.form != nil && targetLang != "ja" { throw PFML3Error.formRequiresJapanese }
 
-        var out = "<|plamo:tag|>dataset<|plamo:msg|>translation"
+        var out = datasetHeader
 
         if let c = r.context, !isBlank(c) {
             try checkText(c, "文脈")
-            out += "<|plamo:tag|>context<|plamo:msg|>" + c
+            out += contextTag + "<|plamo:msg|>" + c
         }
 
         let srcKey = sourceLang.map { "<|plamo:key|>lang<|plamo:val|>" + $0 } ?? ""

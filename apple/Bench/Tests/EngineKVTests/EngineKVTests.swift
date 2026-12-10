@@ -468,9 +468,11 @@ final class EngineKVTests: XCTestCase {
     }
 
     // 13. 区間ごとにトークン化して連結した列が、プロンプト全体のトークン化と一致する（コーパスの全プロンプト）。
-    //     一致しないと 1 ブロックに戻る（layoutFallbacks）ので、その数が 0 であることと区切りの数を確かめる
+    //     一致しないと 1 ブロックに戻るので、区間の終わりがすべてブロックの区切りにあることを確かめる
+    //     （`blockEnds(of:)` は `stats.layoutFallbacks` を数えない。数えるのは decode したリクエストだけ）
     func testSegmentTokenizationMatchesWholePrompt() async throws {
         let e = try await engine(.segments)
+        let before = await e.stats
         var checked = 0
         for d in try Self.corpusDocs() {
             XCTAssertEqual(d.paragraphs.count, d.references.count, d.id)
@@ -490,9 +492,10 @@ final class EngineKVTests: XCTestCase {
                 checked += 1
             }
         }
-        let fallbacks = await e.stats.layoutFallbacks
-        XCTAssertEqual(fallbacks, 0)
         XCTAssertGreaterThanOrEqual(checked, 60)
+        // 区切りを調べただけでは数えない
+        let after = await e.stats
+        XCTAssertEqual(after, before)
     }
 
     // 14. 文脈・用語集つきの文書（history を 1〜3 件で回す）で、`.segments` は history を伸ばした段落で前の区間を再利用し、
@@ -642,8 +645,7 @@ final class EngineKVTests: XCTestCase {
                     }
                 }
             }
-            let fallbacks = await e.stats.layoutFallbacks
-            XCTAssertEqual(fallbacks, 0)
+            // 区間の終わりの位置の比較（上）が、1 ブロックへの fallback も検出する（`blockEnds(of:)` は stats を数えない）
             await e.shutdown()
         }
     }

@@ -125,6 +125,27 @@ final class PFML3SegmentsTests: XCTestCase {
         XCTAssertEqual(PFML3.segments(ofPrompt: "<|plamo:tag|>outputs<|plamo:msg|>a"), ["<|plamo:tag|>outputs<|plamo:msg|>a"])
     }
 
+    /// `PFML3.contextPrefix`（推論側が最初の区間を「ヘッダ＋文脈」と判定するのに使う）は、文脈があるプロンプトの先頭で、
+    /// その最初の区間の先頭でもある。文脈が無い（空白だけを含む）プロンプトはこれで始まらない
+    func testContextPrefixMarksPromptsWithContext() throws {
+        XCTAssertEqual(PFML3.contextPrefix, "<|plamo:tag|>dataset<|plamo:msg|>translation<|plamo:tag|>context")
+        let h = [HistoryPair(source: "One.", translation: "一。")]
+        for history in [[], h] {
+            for glossary in [[], [GlossaryEntry(source: "one", target: "一")]] {
+                let with = try PFML3.buildPrompt(TranslationRequest(text: "Two.", targetLang: "ja", sourceLang: "en",
+                                                                    context: "Numbers.", glossary: glossary, history: history))
+                XCTAssertTrue(with.hasPrefix(PFML3.contextPrefix))
+                XCTAssertEqual(PFML3.segments(ofPrompt: with).first,
+                               PFML3.contextPrefix + "<|plamo:msg|>Numbers.")
+                for context in [nil, "", " \n "] as [String?] {
+                    let without = try PFML3.buildPrompt(TranslationRequest(text: "Two.", targetLang: "ja", sourceLang: "en",
+                                                                           context: context, glossary: glossary, history: history))
+                    XCTAssertFalse(without.hasPrefix(PFML3.contextPrefix))
+                }
+            }
+        }
+    }
+
     func testTestVectorsJoinBack() throws {
         let url = try XCTUnwrap(Bundle.module.url(forResource: "pfml3-test-vectors", withExtension: "json"))
         let obj = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any]

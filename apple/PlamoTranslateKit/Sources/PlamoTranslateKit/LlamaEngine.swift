@@ -5,6 +5,9 @@ import Darwin
 #endif
 import llama
 import PlamoTranslateCore
+#if canImport(os)
+import os
+#endif
 
 public enum LlamaEngineError: LocalizedError {
     case modelLoadFailed(String)
@@ -42,9 +45,9 @@ public enum CompletionEvent: Sendable {
 
 /// `LlamaEngine` の累積カウンタ（計測・テスト用。加算のみで、推論の挙動には影響しない）。
 public struct EngineStats: Sendable, Equatable {
-    /// `run` を開始したリクエスト数（プロンプトのトークナイズまで進んだもの）
+    /// `run` を開始したリクエスト数（プロンプトをトークナイズし、コンテキストに収まったもの。`promptTooLong` は数えない）
     public var requests = 0
-    /// トークナイズしたプロンプトのトークン数の合計（BOS を含む）
+    /// `requests` に数えたリクエストのプロンプトのトークン数の合計（BOS を含む）
     public var promptTokens = 0
     /// `llama_decode` に渡したプロンプトトークン数の合計
     public var promptTokensDecoded = 0
@@ -53,6 +56,7 @@ public struct EngineStats: Sendable, Equatable {
     /// サンプリングした（EOG 以外の）生成トークン数の合計
     public var generatedTokens = 0
     /// `segments` で、区間ごとのトークン化が全体のトークン化と一致せず、プロンプト全体を 1 ブロックとして扱ったリクエスト数
+    /// （`run` で decode したリクエストだけを数える。`blockEnds(of:)` は数えない）
     public var layoutFallbacks = 0
 
     public init() {}
@@ -209,6 +213,8 @@ public actor LlamaEngine {
     /// `kvTokens` のうち、プロンプトのブロックとして decode を終えたブロックの終わりの位置（昇順）。
     /// ブロックをすべて decode し終えたときだけ加える（生成トークンは含まない）。再利用はこの位置でだけ行う
     private var kvBlockEnds: [Int] = []
+    /// 区間ごとのトークン化が全体と一致しなかったことを記録済みか（エンジンごとに 1 回だけ記録する）
+    private var loggedLayoutFallback = false
 
     /// static let は遅延・スレッドセーフに 1 回だけ評価される。
     private static let backendInitialized: Void = { llama_backend_init() }()
@@ -390,6 +396,8 @@ public actor LlamaEngine {
     private struct PromptLayout {
         var tokens: [llama_token]
         var blockEnds: [Int]
+        /// `segments` で区間ごとのトークン化が全体と一致せず、全体を 1 ブロックにした
+        var fellBack = false
     }
 
     /// 区切りは再利用の有無に関係なくプロンプトだけから決まる（同じプロンプトなら常に同じ分け方で計算する）。
@@ -412,20 +420,32 @@ public actor LlamaEngine {
             }
             // 特殊トークンの直前で切っているので、区間ごとのトークン化は全体と同じ列になるはず。
             // 違えば（トークナイザの変更など）、全体を 1 ブロックとして扱う
+            // （数えるのは `run` だけ。ここは `blockEnds(of:)` からも呼ばれる）
             guard tokens == whole, let lastEnd = ends.popLast() else {
-                counters.layoutFallbacks += 1
-                return PromptLayout(tokens: whole, blockEnds: [whole.count])
+                return PromptLayout(tokens: whole, blockEnds: [whole.count], fellBack: true)
             }
             let lastStart = ends.last ?? 0
-            let hasContext = prompt.utf8.starts(with: Self.contextHeader.utf8)
+            // 最初の区間が「ヘッダ＋文脈」か（`PFML3.buildPrompt` は文脈があるときこの形で始まる）
+            let hasContext = prompt.utf8.starts(with: PFML3.contextPrefix.utf8)
             return PromptLayout(tokens: tokens, blockEnds: Self.blockEnds(
                 segmentEnds: ends, hasContext: hasContext, lastStart: lastStart, lastEnd: lastEnd,
                 layout: segmentLayout, block: segmentBlock))
         }
     }
 
-    /// 文脈があるプロンプトの先頭（`PFML3.buildPrompt` の出力）
-    private static let contextHeader = "<|plamo:tag|>dataset<|plamo:msg|>translation<|plamo:tag|>context"
+    /// 区間ごとのトークン化が全体と一致しなかったことを 1 回だけ記録する（トークナイザか PFML3 の区切りの変更を疑う）。
+    private func noteLayoutFallback(promptTokens: Int) {
+        counters.layoutFallbacks += 1
+        guard !loggedLayoutFallback else { return }
+        loggedLayoutFallback = true
+        let message = "LlamaEngine: per-segment tokenization differs from whole-prompt tokenization "
+            + "(\(promptTokens) tokens); decoding the prompt as one block. Further occurrences are counted in stats.layoutFallbacks only."
+        #if canImport(os)
+        Logger(subsystem: "PlamoTranslateKit", category: "LlamaEngine").error("\(message, privacy: .public)")
+        #else
+        FileHandle.standardError.write(Data((message + "\n").utf8))
+        #endif
+    }
 
     /// `segments` のブロックの区切り。
     /// - Parameters:
@@ -502,7 +522,7 @@ public actor LlamaEngine {
     }
 
     /// `prompt` を今の再利用方式で decode するときのブロックの終わりの位置（昇順。最後はトークン数）。計測・テスト用
-    /// （`segments` で区間ごとのトークン化が全体と一致しなければ 1 ブロックになり、`stats.layoutFallbacks` が増える）。
+    /// （`segments` で区間ごとのトークン化が全体と一致しなければ 1 ブロックになる。`stats` は変えない）。
     public func blockEnds(of prompt: String) throws -> [Int] {
         guard !released else { throw CancellationError() }
         return try layout(for: prompt).blockEnds
@@ -572,12 +592,13 @@ public actor LlamaEngine {
         let layout = try self.layout(for: prompt)
         var tokens = layout.tokens
         guard !tokens.isEmpty else { throw LlamaEngineError.tokenizeFailed }
-        counters.requests += 1
-        counters.promptTokens += tokens.count
         let nCtx = Int(llama_n_ctx(ctx))
         guard tokens.count + 1 < nCtx else {
             throw LlamaEngineError.promptTooLong(promptTokens: tokens.count, contextLength: nCtx)
         }
+        counters.requests += 1
+        counters.promptTokens += tokens.count
+        if layout.fellBack { noteLayoutFallback(promptTokens: tokens.count) }
         let budget = min(maxTokens, nCtx - tokens.count - 1)
         // 予算 0 を空の「成功」にしない（打ち切り扱い）
         guard budget > 0 else { emit(.finished(.length)); return }
