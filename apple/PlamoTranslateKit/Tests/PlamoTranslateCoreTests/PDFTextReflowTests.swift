@@ -27,6 +27,15 @@ final class PDFTextReflowTests: XCTestCase {
     private func capitalized(_ s: String) -> String { s.prefix(1).uppercased() + s.dropFirst() }
     private var bodyJoined: String { body.joined(separator: " ") }
     private var body2Joined: String { body2.joined(separator: " ") }
+    /// 0〜23 で互いに違う、右端まで埋まった行（12 を超えると語の順を逆にする）
+    private func uniqueLine(_ k: Int) -> String {
+        let l = line(k % Self.words.count)
+        return k < Self.words.count ? l : l.split(separator: " ").reversed().joined(separator: " ")
+    }
+    /// 空白（と、指定すればハイフン）を除いた文字列。文字が失われず順序が保たれたかを比べる
+    private func squeezed(_ s: String, hyphens: Bool = false) -> String {
+        String(s.filter { !$0.isWhitespace && !(hyphens && $0 == "-") })
+    }
     /// 右端近くまで埋まり、文で終わる行
     private let sentenceEnd = "The engine runs on the device and so your text never leaves it, ever."
 
@@ -59,6 +68,17 @@ final class PDFTextReflowTests: XCTestCase {
     func testEstimatedFullLineWidthIsTheCapacity() {
         let widths = body.map(PDFTextReflow.width)
         XCTAssertEqual(PDFTextReflow.lineCapacity(widths + [1, 2]), widths[0], accuracy: 0.001)
+    }
+
+    func testPageWithANarrowerLayoutUsesItsOwnLineCapacity() {
+        // 2 ページ目だけ段が狭い（行の幅が全体の目安より大きく短い）→ そのページの目安で判断し、行ごとに切らない
+        let narrowWords = "engine runs on the device and".split(separator: " ")
+        let narrow: [String] = (0..<10).map { k in
+            (0..<narrowWords.count).map { String(narrowWords[($0 + k) % narrowWords.count]) }.joined(separator: " ")
+        }
+        let wide: [String] = (0..<12).map { line($0) }
+        let out = paras([wide.joined(separator: "\n"), narrow.joined(separator: "\n")])
+        XCTAssertEqual(out, [(wide + narrow).joined(separator: " ")])
     }
 
     // MARK: - 「次の語がこの行に入ったか」の規則
@@ -260,6 +280,23 @@ final class PDFTextReflowTests: XCTestCase {
                         (lines[2] + lines[3]).trimmingCharacters(in: .whitespaces)])
     }
 
+    func testFullPageFinalJapaneseSentenceDoesNotForceABreak() {
+        // 日本語は次のページの先頭で続きかどうかを判断できないので、「ページ末の文末で区切る」規則を使わない
+        let page1 = ["翻訳はすべて端末の中で行われ、文書が外部に送信されることはありませ",
+                     "ん。段落ごとに翻訳し、直前の段落を文脈としてモデルに渡しています。"]
+        let page2 = ["計測には同じノートパソコンを使い、ほかのアプリケーションは閉じまし",
+                     "た。"]
+        XCTAssertEqual(paras([page1.joined(separator: "\n"), page2.joined(separator: "\n")]),
+                       [(page1 + page2).joined()])
+    }
+
+    func testKoreanLinesJoinWithSpace() {
+        XCTAssertEqual(PDFTextReflow.join("번역은 모두 기기 안에서", "이루어집니다."), "번역은 모두 기기 안에서 이루어집니다.")
+        XCTAssertEqual(PDFTextReflow.join("ㄱ", "ㄴ"), "ㄱ ㄴ")
+        let lines = ["번역은 모두 기기 안에서 이루어지며 문서가 외부로 전송되는 일은", "없습니다."]
+        XCTAssertEqual(paras(lines.joined(separator: "\n")), [lines.joined(separator: " ")])
+    }
+
     func testMixedJapaneseAndLatinSpacing() {
         XCTAssertEqual(PDFTextReflow.join("PLaMo 3 Translate は Apple", "Silicon の Mac で動きます"),
                        "PLaMo 3 Translate は Apple Silicon の Mac で動きます")
@@ -267,13 +304,25 @@ final class PDFTextReflowTests: XCTestCase {
         XCTAssertEqual(PDFTextReflow.join("モデルは", "GGUF 形式です"), "モデルはGGUF 形式です")
     }
 
-    // MARK: - 脚注
+    // MARK: - 脚注（動かさない）
 
-    func testFootnoteIsMovedAfterTheContinuedParagraph() {
+    func testFootnoteStaysInPlace() {
+        // 脚注を段落の後ろへ移す処理は、本文を脚注と誤認して並べ替えることがあったので取りやめた。抽出された順のまま
         let note = "1 The machine was otherwise idle during all measurements."
         let page1 = (body + [note]).joined(separator: "\n")
         let page2 = (["halves, which is why it is joined.", "Next."]).joined(separator: "\n")
-        XCTAssertEqual(paras([page1, page2]), [bodyJoined + " halves, which is why it is joined.", note, "Next."])
+        let out = paras([page1, page2])
+        XCTAssertTrue(out[0].hasPrefix(bodyJoined + " " + note))
+        XCTAssertEqual(squeezed(out.joined()), squeezed(page1 + page2))
+    }
+
+    func testBodyLineStartingWithNumberNearPageBottomKeepsTextOrder() {
+        // "12 engines …" は脚注の形（数字＋空白）だが本文。次のページが小文字で続いても、行の順序は変えない
+        let numbered = "12 engines run on the device and the text never leaves your computer"
+        let page1 = (body + [numbered, line(9)]).joined(separator: "\n")
+        let page2 = (["and it ends here.", "Next."]).joined(separator: "\n")
+        let out = paras([page1, page2])
+        XCTAssertEqual(out, [(body + [numbered, line(9), "and it ends here."]).joined(separator: " "), "Next."])
     }
 
     func testNumberedLineAtPageEndIsNotAFootnoteWhenNextPageStartsAParagraph() {
@@ -281,6 +330,103 @@ final class PDFTextReflowTests: XCTestCase {
         let page1 = (body + ["The end.", item]).joined(separator: "\n")
         let out = paras([page1, body2.joined(separator: "\n")])
         XCTAssertEqual(out, [bodyJoined + " The end.", item, body2Joined])
+    }
+
+    // MARK: - 柱の誤検出（本文を消さない）
+
+    func testTablePagesWithoutPageNumbersKeepNumericRows() {
+        // 表の数字だけの行がページの端にそろっても、ページ番号（ページとともに 1 ずつ増える数）でなければ消さない
+        let third: [String] = (8..<12).map { line($0) }
+        let pageLines: [[String]] = [
+            ["Year Requests Tokens"] + body + ["2023 41 197", "128"],
+            ["2024 60 770", "2024"] + body2 + ["2025 75 912", "7"],
+            ["2026 81 999", "64"] + third + ["2027 90 1024", "3"],
+        ]
+        let pages = pageLines.map { $0.joined(separator: "\n") }
+        let out = PDFTextReflow.paragraphs(fromPages: pages)
+        for row in ["2023 41 197", "128", "2024 60 770", "2024", "2025 75 912", "7", "2026 81 999", "64",
+                    "2027 90 1024", "3"] {
+            XCTAssertTrue(out.contains(row), row)
+        }
+        XCTAssertEqual(squeezed(out), squeezed(pages.joined()))
+    }
+
+    func testOddPageCountWithAlternatingHeadersRemovesThem() {
+        // 左右のページで柱が交互に変わる 5 ページの文書：右の柱は 2 ページにしか無い（半数未満）が、同じ文言なので柱
+        let bodyLines: [[String]] = (0..<5).map { (p: Int) -> [String] in (0..<4).map { uniqueLine(p * 4 + $0) } }
+        let pages: [String] = (0..<5).map { (p: Int) -> String in
+            let header = p % 2 == 0 ? "Design Notes for the Import Pipeline" : "Chapter Two: Line Breaking"
+            let lines: [String] = [header] + bodyLines[p] + ["\(p + 1)"]
+            return lines.joined(separator: "\n")
+        }
+        XCTAssertEqual(paras(pages), [bodyLines.joined().joined(separator: " ")])
+    }
+
+    func testSinglePageNumberIsOnlyRemovedAtTheFirstOrLastLine() {
+        let text = (body + ["128", "the end of the table."]).joined(separator: "\n")
+        XCTAssertTrue(PDFTextReflow.paragraphs(fromPageText: text).contains("128"))
+        XCTAssertEqual(paras((["3"] + body).joined(separator: "\n")), [bodyJoined])
+    }
+
+    // MARK: - 長い段落
+
+    func testVeryLongRunIsSplitAtASentenceEndWithoutLosingText() {
+        // 区切りの無い長いテキストは、5000 字を超えたら次の文末で区切る。文字は失わない
+        var lines: [String] = []
+        // 10 行ごとに文で終わる（どの行も右端まで埋まっているので、長さの上限が無ければ 1 段落になる）
+        for k in 0..<160 { lines.append(k % 10 == 9 ? line(k) + "." : line(k)) }
+        let out = paras(lines.joined(separator: "\n"))
+        XCTAssertGreaterThan(out.count, 1)
+        for p in out.dropLast() {
+            XCTAssertTrue(p.hasSuffix("."))
+            XCTAssertGreaterThan(p.count, PDFTextReflow.maxParagraphLength)
+            XCTAssertLessThan(p.count, PDFTextReflow.maxParagraphLength + 1000)
+        }
+        XCTAssertEqual(out.joined(separator: " "), lines.joined(separator: " "))
+    }
+
+    // MARK: - 失わない・並べ替えない（コーパスに似た入力）
+
+    /// 各ページの行。"@" で始まる行は柱・ページ番号（取り除かれてよい）
+    private var corpusLikeFixtures: [(name: String, pages: [[String]])] {
+        typealias Pages = [[String]]
+        let ja = ["翻訳はすべて端末の中で行われ、文書が外部に送信されることはありませ", "ん。段落ごとに翻訳し、直前の段落を文脈としてモデルに渡しています。"]
+        let splits = [("transla-", "tion"), ("docu-", "ment"), ("compu-", "ter")]
+        let headers: Pages = (1...3).map { (n: Int) -> [String] in
+            let header = ["@Design Notes for the Import Pipeline", line(n), line(n + 4)]
+            return header + ["the " + splits[n - 1].0, splits[n - 1].1 + " of page \(n).", "@Page \(n) of 3"]
+        }
+        let footnotes: Pages = [body + ["1 The machine was otherwise idle.", "* Measured twice."], ["halves of it.", "Next."]]
+        let numberedBody: Pages = [body + ["12 engines run on the device and the text never leaves your computer", "@- 1 -"],
+                                   ["and it ends here.", "@- 2 -"]]
+        let table: Pages = [body + ["2023 41 197", "@1"], ["2024 60 770"] + body2 + ["@2"], ["2025 75 912", "128", "@3"]]
+        let reportTitle = "Annual Engineering Review 2024"
+        let report: Pages = [["@" + reportTitle, reportTitle, "2024"] + body + ["@1 / 2"],
+                             ["@" + reportTitle] + body2 + ["Figure 2: Memory use.", "@2 / 2"]]
+        let japanese: Pages = [["@開発ガイド", "\u{3000}" + ja[0], ja[1], "@— 1 —"],
+                               ["@開発ガイド", "計測には同じノートパソコンを使い、ほかのアプリケーションは閉じまし", "た。", "@— 2 —"]]
+        let alternating: Pages = (0..<5).map { (p: Int) -> [String] in
+            let header = "@" + (p % 2 == 0 ? "Design Notes" : "Line Breaking")
+            let lines: [String] = (0..<3).map { uniqueLine(p * 3 + $0) }
+            return [header] + lines + ["@\(p + 1)"]
+        }
+        let lists: Pages = [body + [sentenceEnd, "• Remove headers", "(1) the first item", "[2] A. Tanaka. Report, 2020."],
+                            ["- which is small", "2) last"]]
+        let korean: Pages = [["번역은 모두 기기 안에서 이루어지며 문서가 외부로 전송되는 일은", "없습니다. 단락마다 번역합니다."]]
+        let singlePage: Pages = [body + ["@— 1 —"]]
+        return [("headers", headers), ("footnotes", footnotes), ("numbered-body", numberedBody), ("table", table),
+                ("report", report), ("japanese", japanese), ("alternating", alternating), ("lists", lists),
+                ("korean", korean), ("single-page", singlePage)]
+    }
+
+    func testCorpusLikeFixturesLoseNoTextAndKeepOrder() {
+        for (name, fixture) in corpusLikeFixtures {
+            let pages = fixture.map { $0.map { $0.hasPrefix("@") ? String($0.dropFirst()) : $0 }.joined(separator: "\n") }
+            let kept = fixture.flatMap { $0.filter { !$0.hasPrefix("@") } }
+            let out = PDFTextReflow.paragraphs(fromPages: pages)
+            // 空白と行末のハイフン（外してよい）を除いて、残すべき行の文字が同じ順にちょうど 1 回ずつ出る
+            XCTAssertEqual(squeezed(out, hyphens: true), squeezed(kept.joined(), hyphens: true), name)
+        }
     }
 
     // MARK: - 補助
