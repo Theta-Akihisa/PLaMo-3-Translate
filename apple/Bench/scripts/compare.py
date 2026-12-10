@@ -43,6 +43,10 @@ def gen_tps(requests):
 
 
 def pass_metrics(p):
+    # 初期版（繰り返しなし）の結果ファイルも読めるようにする
+    for one, many in (("cold", "colds"), ("editEdited", "editEditeds"), ("editOriginal", "editOriginals")):
+        if p.get(one) and not p.get(many):
+            p[many] = [p[one]]
     docs = p["documents"]
     paras = [r for d in docs for r in d["paragraphs"]]
     m = {
@@ -57,13 +61,14 @@ def pass_metrics(p):
     for d in docs:
         m[f"seconds[{d['id']}]"] = d["seconds"]
         m[f"decoded[{d['id']}]"] = d["promptTokensDecoded"]
-    if p.get("editEdited"):
-        m["E4_edit_ttft"] = p["editEdited"]["ttft"]
-        m["E4_edit_decoded"] = p["editEdited"]["promptTokensDecoded"]
-        m["edit_original_ttft"] = p["editOriginal"]["ttft"]
-    if p.get("cold"):
-        m["cold_ttft"] = p["cold"]["ttft"]
-        m["cold_gen_tps"] = p["cold"]["genTokensPerSecond"]
+    if p.get("editEditeds"):
+        # 1 回目（直前が文書の最後の段落）と 2 回目以降（直前が編集前の段落）を含めた中央値
+        m["E4_edit_ttft"] = statistics.median(r["ttft"] for r in p["editEditeds"])
+        m["E4_edit_decoded"] = p["editEditeds"][0]["promptTokensDecoded"]
+        m["edit_original_ttft_first"] = p["editOriginals"][0]["ttft"]
+    if p.get("colds"):
+        m["cold_ttft"] = statistics.median(r["ttft"] for r in p["colds"])
+        m["cold_gen_tps"] = statistics.median(r["genTokensPerSecond"] for r in p["colds"])
     if p.get("midEdit"):
         m["mid_edit_ttft"] = p["midEdit"]["ttft"]
         m["mid_edit_seconds"] = p["midEdit"]["seconds"]
@@ -81,6 +86,8 @@ def summary(result):
         med = statistics.median(vals)
         spread = (max(vals) - min(vals)) / med if med else 0.0
         out[k] = {"median": med, "spread": spread, "values": vals}
+    if result.get("peakRssAnonKiB"):
+        out["peak_rss_anon_mib"] = {"median": result["peakRssAnonKiB"] / 1024, "spread": 0.0, "values": []}
     if result.get("peakRSSKiB"):
         out["peak_rss_mib"] = {"median": result["peakRSSKiB"] / 1024, "spread": 0.0, "values": []}
     return out
@@ -204,6 +211,9 @@ def cmd_compare(base_path, new_path):
     if "mid_edit_ttft" in rows:
         guards["mid_edit_ttft"] = {"ratio": rows["mid_edit_ttft"]["ratio"], "max": 1.0 / 0.97,
                                    "ok": rows["mid_edit_ttft"]["ratio"] <= 1.0 / 0.97}
+    if "peak_rss_anon_mib" in rows:
+        guards["peak_rss_anon"] = {"ratio": rows["peak_rss_anon_mib"]["ratio"], "max": 1.05,
+                                   "ok": rows["peak_rss_anon_mib"]["ratio"] <= 1.05}
     if "peak_rss_mib" in rows:
         guards["peak_rss"] = {"ratio": rows["peak_rss_mib"]["ratio"], "max": 1.05,
                               "ok": rows["peak_rss_mib"]["ratio"] <= 1.05}
