@@ -70,7 +70,7 @@ def pass_metrics(p):
         m["cold_ttft"] = statistics.median(r["ttft"] for r in p["colds"])
         m["cold_gen_tps"] = statistics.median(r["genTokensPerSecond"] for r in p["colds"])
     if p.get("midEdit"):
-        m["mid_edit_ttft"] = p["midEdit"]["ttft"]
+        m["mid_edit_ttft"] = statistics.median([p["midEdit"]["ttft"]] + [r["ttft"] for r in p.get("midEditRepeats") or []])
         m["mid_edit_seconds"] = p["midEdit"]["seconds"]
         m["mid_edit_decoded"] = p["midEdit"]["promptTokensDecoded"]
     return m

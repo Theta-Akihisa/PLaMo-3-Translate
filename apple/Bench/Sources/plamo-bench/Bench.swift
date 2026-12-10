@@ -9,6 +9,9 @@ import Foundation
 import PlamoTranslateCore
 import PlamoTranslateKit
 import llama
+#if canImport(Glibc)
+import Glibc
+#endif
 
 // MARK: - Options
 
@@ -26,14 +29,19 @@ struct Options {
     var only: Set<String> = []
     var extras = true
     var replay = ""
-    /// LlamaEngine の KV キャッシュ再利用
-    var reuse = true
-    /// history の方式: "sliding"（基準: 直前 limit 件）/ "window"（HistoryWindow: 追記のみで伸ばして一度に縮める）
+    /// LlamaEngine の KV キャッシュ再利用: off / prefix（on）/ aligned
+    var reuse = "off"
+    /// n_ubatch（nil ならエンジンの既定）
+    var microBatch: Int?
+    /// history の方式: "sliding"（基準: 直前 limit 件）/ "document"（Translator の既定 `HistoryWindow.document`）/
+    /// "window"（`HistoryWindow(keep:capacity:maxCharacters:)` を --keep / --capacity / --max-chars で指定）
     var history = "sliding"
     var capacity: Int?
-    var maxCharacters: Int? = HistoryWindow.defaultMaxCharacters
+    var keep: Int?
+    var maxCharacters: Int?
     var coldRepeats = 3
     var editRepeats = 5
+    var midEditRepeats = 3
     var editShortMaxTokens = 8
 
     static func parse(_ args: [String]) -> Options {
@@ -59,10 +67,12 @@ struct Options {
             case "--only": o.only.insert(value())
             case "--no-extras": o.extras = false
             case "--replay": o.replay = value()
-            case "--reuse": o.reuse = value() == "on"
+            case "--reuse": let v = value(); o.reuse = v == "on" ? "prefix" : v
+            case "--ubatch": o.microBatch = Int(value())!
             case "--cold-repeats": o.coldRepeats = Int(value())!
             case "--history": o.history = value()
             case "--capacity": o.capacity = Int(value())!
+            case "--keep": o.keep = Int(value())!
             case "--max-chars": let v = Int(value())!; o.maxCharacters = v > 0 ? v : nil
             case "--edit-repeats": o.editRepeats = Int(value())!
             default: fatalError("unknown option \(args[i])")
@@ -132,6 +142,9 @@ struct PassResult: Codable {
     var colds: [RequestResult]
     var documents: [DocumentResult]
     var midEdit: RequestResult?
+    /// 2 回目以降の文書途中の編集（文書の最後の段落を送り直して KV を文書翻訳直後の状態に戻してから、
+    /// 同じ編集段落のプロンプトを生成 `editShortMaxTokens` で送る。TTFT を測るため）
+    var midEditRepeats: [RequestResult]?
     /// 約 300 トークンの段落とその最後の文を編集した版を交互に送る（`editRepeats` 回。
     /// 1 回目は全文を生成し、2 回目以降は TTFT を測るために生成を `editShortMaxTokens` で打ち切る）
     var editOriginals: [RequestResult]
@@ -172,8 +185,22 @@ func peakRSSKiB() -> Int? { procStatusKiB("VmHWM") }
 
 /// 匿名メモリ（KV キャッシュ・計算バッファなど。モデルの mmap を含まない）の最大値。リクエストごとに測る。
 var peakAnonKiB = 0
-func sampleAnon() {
-    if let v = procStatusKiB("RssAnon") { peakAnonKiB = max(peakAnonKiB, v) }
+let traceMemory = ProcessInfo.processInfo.environment["PLAMO_BENCH_TRACE_MEMORY"] != nil
+func sampleAnon(_ label: @autoclosure () -> String = "") {
+    guard let v = procStatusKiB("RssAnon") else { return }
+    if traceMemory && v > peakAnonKiB + 1024 { log("RssAnon \(v / 1024) MiB after \(label())") }
+    peakAnonKiB = max(peakAnonKiB, v)
+}
+
+/// エンジンを閉じたあと、解放済みのヒープを OS に返す。返さないと、閉じたエンジンの分が次のエンジンの
+/// 最大メモリに上乗せされる（アプリはエンジンを 1 つだけ持つので、計測もエンジン 1 つ分にそろえる）。
+func shutdownAndRelease(_ engine: LlamaEngine) async {
+    await engine.shutdown()
+    #if canImport(Glibc)
+    // malloc_trim は Glibc モジュールに出ていないので dlsym で引く
+    typealias MallocTrim = @convention(c) (Int) -> Int32
+    if let sym = dlsym(nil, "malloc_trim") { _ = unsafeBitCast(sym, to: MallocTrim.self)(0) }
+    #endif
 }
 
 /// `Translator.translate` と同じ手順で 1 リクエストを処理する
@@ -182,6 +209,8 @@ final class Runner {
     let engine: LlamaEngine
     let options: Options
     var recordPrompts = false
+    /// 直前に送ったプロンプト
+    var lastPrompt = ""
     var prompts: [String] = []
 
     init(engine: LlamaEngine, options: Options) {
@@ -209,6 +238,7 @@ final class Runner {
              maxTokens: Int? = nil) async throws -> RequestResult {
         let start = start ?? clock.now
         if recordPrompts { prompts.append(prompt) }
+        lastPrompt = prompt
         let before = await engine.stats
         var first: ContinuousClock.Instant?
         var raw = ""
@@ -221,8 +251,8 @@ final class Runner {
             }
         }
         let end = clock.now
-        sampleAnon()
         let after = await engine.stats
+        sampleAnon("\(kind)#\(index) prompt=\(after.promptTokens - before.promptTokens) decoded=\(after.promptTokensDecoded - before.promptTokensDecoded) gen=\(after.generatedTokens - before.generatedTokens)")
         let generated = after.generatedTokens - before.generatedTokens
         let firstAt = first ?? end
         let genSeconds = seconds(end - firstAt)
@@ -243,11 +273,14 @@ final class Runner {
 }
 
 /// 文書翻訳の history の窓。sliding は基準（直前 `limit` 件。`HistoryWindow.sliding` は従来の
-/// `Array(history.suffix(limit))` と同じ列を返す）、window は Translator と同じ `HistoryWindow`。
+/// `Array(history.suffix(limit))` と同じ列を返す）。iteration 2 の窓は `--history window`
+/// （既定: keep = limit, capacity = 3 × limit。計測時は --max-chars 6000 を指定）。
 func makeHistory(_ options: Options, limit: Int) -> HistoryWindow {
     switch options.history {
     case "sliding": return .sliding(limit: limit)
-    case "window": return HistoryWindow(limit: limit, capacity: options.capacity, maxCharacters: options.maxCharacters)
+    case "document": return .document(limit: limit)
+    case "window": return HistoryWindow(keep: options.keep ?? limit, capacity: options.capacity ?? limit * 3,
+                                        maxCharacters: options.maxCharacters)
     default: fatalError("unknown --history \(options.history)")
     }
 }
@@ -277,7 +310,7 @@ func translateDocument(_ text: String, id: String, settings: TranslationSettings
             index += 1
             continue
         }
-        let r = try await runner.run(req, kind: "paragraph", index: index, historyTrimTarget: history.limit)
+        let r = try await runner.run(req, kind: "paragraph", index: index, historyTrimTarget: history.keep)
         doc.complete(output: r.output)
         if !r.truncated && !r.output.isEmpty {
             history.append(HistoryPair(source: src, translation: r.output))
@@ -298,12 +331,13 @@ func translateDocument(_ text: String, id: String, settings: TranslationSettings
 func makeEngine(_ options: Options) throws -> LlamaEngine {
     #if BENCH_BASELINE_ENGINE
     // 基準値の計測用（KV 再利用の API が無い版の LlamaEngine でビルドする: -Xswiftc -DBENCH_BASELINE_ENGINE）
-    precondition(!options.reuse, "baseline engine has no KV reuse; pass --reuse off")
+    precondition(options.reuse == "off" && options.microBatch == nil, "baseline engine has no KV reuse; pass --reuse off")
     return try LlamaEngine(modelURL: URL(fileURLWithPath: options.model), contextLength: options.contextLength,
                            threads: options.threads)
     #else
+    guard let mode = PromptCacheReuse(rawValue: options.reuse) else { fatalError("unknown --reuse \(options.reuse)") }
     return try LlamaEngine(modelURL: URL(fileURLWithPath: options.model), contextLength: options.contextLength,
-                           threads: options.threads, reusePromptCache: options.reuse)
+                           threads: options.threads, promptCache: mode, microBatch: options.microBatch ?? LlamaEngine.defaultMicroBatch)
     #endif
 }
 
@@ -328,17 +362,14 @@ func runPass(_ pass: Int, warmup: Bool, corpus: Corpus, texts: [String: String],
         let c = corpus.cold
         let request = TranslationRequest(text: c.text, targetLang: c.targetLang, sourceLang: c.sourceLang)
         result.colds.append(try await runner.run(request, kind: "cold", index: 0))
-        for i in stride(from: 1, to: options.coldRepeats, by: 1) {
-            let e = try makeEngine(options)
-            result.colds.append(try await Runner(engine: e, options: options).run(request, kind: "cold", index: i))
-            await e.shutdown()
-        }
+        // 2 回目以降はこのパスのエンジンを閉じたあとに測る（エンジンを 2 つ同時に持たない）
     }
     for doc in corpus.documents where options.only.isEmpty || options.only.contains(doc.id) {
         let s = settings(for: doc, options: options)
         var cache: [String: String] = [:]
         let text = texts[doc.id]!
         let r = try await translateDocument(text, id: doc.id, settings: s, runner: runner, cache: &cache)
+        let lastParagraphPrompt = runner.lastPrompt
         result.documents.append(r)
         log("pass \(pass) \(doc.id): \(String(format: "%.1f", r.seconds))s decoded=\(r.promptTokensDecoded) reused=\(r.reusedTokens) gen=\(r.generatedTokens)")
         if options.extras, doc.id == corpus.midEdit.document {
@@ -349,6 +380,16 @@ func runPass(_ pass: Int, warmup: Bool, corpus: Corpus, texts: [String: String],
             let e = try await translateDocument(edited, id: doc.id + "+edit", settings: s, runner: runner, cache: &cache)
             precondition(e.paragraphs.count == 1, "mid edit should miss the cache exactly once")
             result.midEdit = e.paragraphs[0]
+            let editedPrompt = runner.lastPrompt
+            var reps: [RequestResult] = []
+            for i in stride(from: 1, to: options.midEditRepeats, by: 1) {
+                _ = try await runner.run(prompt: lastParagraphPrompt, kind: "restore", index: i, historyPairs: -1,
+                                         maxTokens: options.editShortMaxTokens)
+                reps.append(try await runner.run(prompt: editedPrompt, kind: "midEdit", index: i,
+                                                 historyPairs: e.paragraphs[0].historyPairs,
+                                                 maxTokens: options.editShortMaxTokens))
+            }
+            result.midEditRepeats = reps
         }
     }
     if options.extras {
@@ -364,7 +405,16 @@ func runPass(_ pass: Int, warmup: Bool, corpus: Corpus, texts: [String: String],
                 kind: "editEdited", index: i, maxTokens: n))
         }
     }
-    await engine.shutdown()
+    await shutdownAndRelease(engine)
+    if options.extras {
+        let c = corpus.cold
+        let request = TranslationRequest(text: c.text, targetLang: c.targetLang, sourceLang: c.sourceLang)
+        for i in stride(from: 1, to: options.coldRepeats, by: 1) {
+            let e = try makeEngine(options)
+            result.colds.append(try await Runner(engine: e, options: options).run(request, kind: "cold", index: i))
+            await shutdownAndRelease(e)
+        }
+    }
     return (result, runner.prompts)
 }
 
@@ -378,7 +428,7 @@ func replay(_ path: String, options: Options) async throws -> PassResult {
     for (i, p) in source.prompts.enumerated() {
         rs.append(try await runner.run(prompt: p, kind: "replay", index: i, historyPairs: -1))
     }
-    await engine.shutdown()
+    await shutdownAndRelease(engine)
     let total = rs.reduce(0.0) { $0 + $1.seconds }
     return PassResult(pass: 0, warmup: false, colds: [], documents: [DocumentResult(
         id: "replay", seconds: total,
@@ -402,8 +452,9 @@ struct Bench {
             "threads": "\(options.threads)", "contextLength": "\(options.contextLength)",
             "maxTokens": "\(options.maxTokens)", "historyLimit": "\(options.historyLimit)",
             "runs": "\(options.runs)", "warmup": "\(options.warmup)",
-            "reuse": options.reuse ? "on" : "off",
+            "reuse": options.reuse, "ubatch": options.microBatch.map(String.init) ?? "default",
             "history": options.history, "capacity": options.capacity.map(String.init) ?? "default",
+            "keep": options.keep.map(String.init) ?? "historyLimit",
             "maxCharacters": options.maxCharacters.map(String.init) ?? "none",
             "coldRepeats": "\(options.coldRepeats)", "editRepeats": "\(options.editRepeats)",
         ]
