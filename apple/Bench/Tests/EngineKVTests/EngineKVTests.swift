@@ -19,6 +19,21 @@ final class EngineKVTests: XCTestCase {
     // 共有エンジンの `segments` は区間ごとに区切る `.structure`（既定と同じ。n_ubatch 512 の既定のエンジンは 11・12、
     // `.tail` は 11・18・19 で確かめる）
 
+    /// 共有エンジンを解放してから終わる。Metal ではモデルを解放しないままプロセスが終了すると、llama.cpp の終了処理
+    /// （`ggml_metal_device_free` の `GGML_ASSERT([rsets->data count] == 0)`）で abort する（signal 6）。
+    override class func tearDown() {
+        if let e = shared {
+            shared = nil
+            let done = DispatchSemaphore(value: 0)
+            Task.detached {
+                await e.shutdown()
+                done.signal()
+            }
+            done.wait()
+        }
+        super.tearDown()
+    }
+
     private func engine(_ mode: PromptCacheReuse) async throws -> LlamaEngine {
         guard let path = ProcessInfo.processInfo.environment["PLAMO_MODEL"], !path.isEmpty else {
             throw XCTSkip("PLAMO_MODEL is not set")
