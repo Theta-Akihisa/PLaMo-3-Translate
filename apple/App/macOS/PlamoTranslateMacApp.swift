@@ -166,6 +166,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         false
     }
 
+    /// 終了前にモデルを解放する。Metal ではモデルを解放しないままプロセスが終了すると、llama.cpp の終了処理が
+    /// assert で abort し「予期せず終了」になる。解放が長引いても終了できるよう、最大 5 秒で打ち切る。
+    private var terminationPending = false
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !terminationPending else { return .terminateLater }
+        terminationPending = true
+        AppModel.shared.stopTranslation()
+        let translator = AppModel.shared.translator
+        Task { @MainActor [weak self] in
+            await translator.shutdown()
+            self?.replyToTermination(sender)
+        }
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            self?.replyToTermination(sender)
+        }
+        return .terminateLater
+    }
+
+    private func replyToTermination(_ sender: NSApplication) {
+        guard terminationPending else { return }
+        terminationPending = false
+        sender.reply(toApplicationShouldTerminate: true)
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         AppModel.shared.stopTranslation()
         AppModel.shared.flushHistory()

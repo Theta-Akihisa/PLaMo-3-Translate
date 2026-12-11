@@ -156,6 +156,14 @@ public final class Translator: ObservableObject {
         }
     }
 
+    /// `unload()` してから、読み込み中の load の中止とモデルの解放が終わるまで待つ。アプリの終了前に呼ぶ。
+    /// Metal では、モデルを解放しないままプロセスが終了すると llama.cpp の終了処理（`ggml_metal_device_free` の
+    /// `GGML_ASSERT([rsets->data count] == 0)`）で abort する。
+    public func shutdown() async {
+        unload()
+        await lifecycle?.value
+    }
+
     // MARK: - Translate
 
     /// 1 リクエスト（1 セグメント）を翻訳し、テキスト差分をストリームする。
